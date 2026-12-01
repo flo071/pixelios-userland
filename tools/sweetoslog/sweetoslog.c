@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <stdarg.h>
 #include <time.h>
+#include <signal.h>
 #include <dlfcn.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -215,6 +216,12 @@ int
 main(int argc, char **argv)
 {
 	int a = 1;
+
+	/* runs oslog4-6: output stopped for good after 42..1500 lines while other console writers went on, heartbeat included. A
+	 * background process writing to a terminal with TOSTOP gets SIGTTOU and is stopped; ignore it (and SIGTTIN), own session. */
+	signal(SIGTTOU, SIG_IGN);
+	signal(SIGTTIN, SIG_IGN);
+	(void)setsid();
 
 	for (; a < argc && argv[a][0] == '-'; a++) {
 		if (strcmp(argv[a], "-d") == 0) {
