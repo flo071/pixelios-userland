@@ -21,3 +21,5 @@ site/
 tools/mesa-csf/sweetcomputetest
 # output of tools/mesa-csf/build-dylib.sh (signed iOS dylib, regenerated; publication review 2026-11-29 userland F3)
 tools/mesa-csf/libsweetgl.dylib
+# built by tools/sweetoslog/build.sh (signed iOS binary, never committed)
+tools/sweetoslog/sweetoslog
