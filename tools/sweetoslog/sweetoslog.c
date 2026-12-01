@@ -26,7 +26,7 @@ enum {
 };
 enum { OS_ACTIVITY_STREAM_TYPE_LOG_MESSAGE = 0x0400, OS_ACTIVITY_STREAM_TYPE_LEGACY_LOG_MESSAGE = 0x0480 };
 
-struct os_log_message_s {               /* ActivityStreamSPI.h: os_log_message_s (only the fields before category are read) */
+struct os_log_message_s {               /* opaque here: only its address is passed to os_log_copy_formatted_message */
 	uint64_t trace_id;
 	const uint8_t *image_uuid;
 	const char *image_path;
@@ -109,10 +109,11 @@ attach(int32_t pid, const char *name)
 			return true;
 		}
 		s_lines++;
+		/* only the formatted text: the subsystem/category offsets inside os_log_message_s are not known for iOS 16 (reading them at
+		 * +64/+72 faulted, run oslog2) */
 		char *m = s_copy_fmt(&e->log_message);
-		const char *sub = e->log_message.subsystem, *cat = e->log_message.category;
 
-		printf("OSLOG %s[%d] %s:%s %.400s\n", lab, pid, sub ? sub : "-", cat ? cat : "-", m ? m : "(no text)");
+		printf("OSLOG %s[%d] %.400s\n", lab, pid, m ? m : "(no text)");
 		fflush(stdout);
 		free(m);
 		return true;
