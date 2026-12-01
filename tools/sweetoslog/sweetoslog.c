@@ -38,9 +38,9 @@ struct os_log_message_s {               /* ActivityStreamSPI.h: os_log_message_s
 	const char *subsystem;
 	const char *category;
 };
-struct os_activity_stream_entry_s {     /* ActivityStreamSPI.h: os_activity_stream_entry_s up to the union */
+struct os_activity_stream_entry_s {     /* ActivityStreamSPI.h: os_activity_stream_entry_s up to the union (union at +48; a first
+					 * build with a trace_id field here put it at +64 and crashed in os_log_copy_formatted_message, run oslog1) */
 	uint32_t type;
-	uint64_t trace_id;
 	int32_t pid;
 	uint64_t proc_id;
 	const uint8_t *proc_imageuuid;
@@ -52,6 +52,7 @@ struct os_activity_stream_entry_s {     /* ActivityStreamSPI.h: os_activity_stre
 		uint8_t pad[512];
 	};
 };
+_Static_assert(__builtin_offsetof(struct os_activity_stream_entry_s, log_message) == 48, "union at +48");
 typedef struct os_activity_stream_entry_s *os_activity_stream_entry_t;
 typedef bool (^os_activity_stream_block_t)(os_activity_stream_entry_t entry, int error);
 
