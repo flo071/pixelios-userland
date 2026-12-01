@@ -17,6 +17,7 @@
 #include <time.h>
 #include <signal.h>
 #include <sys/sysctl.h>
+#include <sys/stat.h>
 #include <dlfcn.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -82,6 +83,7 @@ static volatile long s_seen[256], s_types_log, s_types_other, s_errs;   /* heart
  * the process lived, so a console write blocked and every later printf waited on the stdio lock). Every line now goes through one
  * non-blocking write(2) to our own /dev/console fd: on EAGAIN it retries for at most ~20 ms, then drops the line and counts it. */
 static int s_con = -1;
+static int s_prio;           /* 1 = this line bypasses the rate limit */
 static volatile long s_dropped;
 
 static void
@@ -110,7 +112,7 @@ out(const char *fmt, ...)
 		win_start = now;
 		win_lines = 0;
 	}
-	if (++win_lines > 95) {
+	if (++win_lines > 95 && !s_prio) {
 		s_dropped++;
 		return;
 	}
@@ -220,7 +222,11 @@ attach(int32_t pid, const char *name)
 			return true;
 		}
 
+		/* the plug-in's own lines and the routing decisions are never dropped (run pa2: 8608 lines dropped in the start burst) */
+		s_prio = m != NULL && (strstr(m, "PixOSAudio") != NULL || strstr(m, "VirtualAudio_PlugIn") != NULL || strstr(m, "AQMEIO_HAL") != NULL ||
+		    strstr(m, "LoadPlugIns") != NULL || strstr(m, "PredictedRout") != NULL);
 		out("OSLOG %s[%d] %.400s", lab, pid, m ? m : "(no text)");
+		s_prio = 0;
 		free(m);
 		return true;
 	});
@@ -265,6 +271,20 @@ main(int argc, char **argv)
 		return 1;
 	}
 	out("OSLOG: sweetoslog up, %d names, flags %#x, cap %ld lines", argc - a, s_flags, s_max);
+	{
+		static const char *const chk[] = { "/System/Library/Audio/Plug-Ins/HAL/PixOSAudio.driver/PixOSAudio",
+		                                   "/System/Library/Audio/Plug-Ins/HAL/PixOSAudio.driver/Info.plist",
+		                                   "/Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/VirtualAudio" };
+		for (unsigned i = 0; i < sizeof(chk) / sizeof(chk[0]); i++) {
+			struct stat st;
+
+			if (stat(chk[i], &st) == 0) {
+				out("OSLOG: file %s present, %lld bytes, mode %o", chk[i], (long long)st.st_size, st.st_mode & 07777);
+			} else {
+				out("OSLOG: file %s MISSING (errno %d)", chk[i], errno);
+			}
+		}
+	}
 	char **names = argv + a;
 	int nnames = argc - a;
 	dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
