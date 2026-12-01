@@ -10,6 +10,7 @@
  * -d adds debug-level messages (default: default + info). Processes that start later or restart are picked up by a 2 s rescan.
  * Read-only: it only receives log messages. Diagnostics for the cheetah (Pixel 7 Pro) port, source only (no prebuilt binary in git).
  */
+#include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -148,6 +149,77 @@ out(const char *fmt, ...)
 	}
 	if (off < (size_t)n) {
 		s_dropped++;
+	}
+}
+
+/* Device census (run pa3: the PixOSAudio bundle is on the phone and mediaserverd loads 10 plug-ins, but no line of ours shows):
+ * every 30 s, the HAL's device list through the CoreAudio client API (AudioObject* in CoreAudio.framework, looked up with dlsym),
+ * one row per device: id, name, UID, transport type, output stream count. */
+typedef uint32_t AOID;
+typedef struct { uint32_t sel, scope, elem; } AOAddr;
+typedef int32_t (*ao_size_f)(AOID, const AOAddr *, uint32_t, const void *, uint32_t *);
+typedef int32_t (*ao_get_f)(AOID, const AOAddr *, uint32_t, const void *, uint32_t *, void *);
+#define FCC(a, b, c, d) ((uint32_t)(a) << 24 | (uint32_t)(b) << 16 | (uint32_t)(c) << 8 | (uint32_t)(d))
+
+static void
+census(void)
+{
+	static ao_size_f gsize;
+	static ao_get_f gget;
+	static int tried;
+
+	if (!tried) {
+		tried = 1;
+		void *h = dlopen("/System/Library/Frameworks/CoreAudio.framework/CoreAudio", RTLD_NOW);
+
+		gsize = (ao_size_f)dlsym(h ? h : RTLD_DEFAULT, "AudioObjectGetPropertyDataSize");
+		gget = (ao_get_f)dlsym(h ? h : RTLD_DEFAULT, "AudioObjectGetPropertyData");
+		out("OSLOG CENSUS: CoreAudio %s, size %p get %p", h ? "loaded" : "not loaded", (void *)gsize, (void *)gget);
+	}
+	if (gsize == NULL || gget == NULL) {
+		return;
+	}
+	AOAddr devs = { FCC('d', 'e', 'v', '#'), FCC('g', 'l', 'o', 'b'), 0 };
+	uint32_t sz = 0;
+	int32_t e = gsize(1, &devs, 0, NULL, &sz);
+
+	if (e != 0 || sz == 0) {
+		out("OSLOG CENSUS: device list error %d size %u", e, sz);
+		return;
+	}
+	AOID ids[64];
+	uint32_t n = sz / 4 > 64 ? 64 : sz / 4;
+
+	sz = n * 4;
+	e = gget(1, &devs, 0, NULL, &sz, ids);
+	out("OSLOG CENSUS: %u devices (err %d)", sz / 4, e);
+	for (uint32_t i = 0; i < sz / 4; i++) {
+		char name[96] = "?", uid[96] = "?";
+		CFStringRef cs = NULL;
+		uint32_t cz = sizeof(cs), tt = 0, tz = 4, so = 0;
+		AOAddr an = { FCC('l', 'n', 'a', 'm'), FCC('g', 'l', 'o', 'b'), 0 };
+
+		if (gget(ids[i], &an, 0, NULL, &cz, &cs) == 0 && cs != NULL) {
+			CFStringGetCString(cs, name, sizeof(name), kCFStringEncodingUTF8);
+			CFRelease(cs);
+		}
+		cs = NULL;
+		cz = sizeof(cs);
+		AOAddr au = { FCC('u', 'i', 'd', ' '), FCC('g', 'l', 'o', 'b'), 0 };
+
+		if (gget(ids[i], &au, 0, NULL, &cz, &cs) == 0 && cs != NULL) {
+			CFStringGetCString(cs, uid, sizeof(uid), kCFStringEncodingUTF8);
+			CFRelease(cs);
+		}
+		AOAddr at = { FCC('t', 'r', 'a', 'n'), FCC('g', 'l', 'o', 'b'), 0 };
+
+		(void)gget(ids[i], &at, 0, NULL, &tz, &tt);
+		AOAddr as = { FCC('s', 't', 'm', '#'), FCC('o', 'u', 't', 'p'), 0 };
+
+		(void)gsize(ids[i], &as, 0, NULL, &so);
+		out("OSLOG CENSUS: dev %u name '%s' uid '%s' transport '%c%c%c%c' out-streams %u", ids[i], name, uid,
+		    (tt >> 24) & 0xff ? (int)(tt >> 24) & 0xff : '.', (tt >> 16) & 0xff ? (int)(tt >> 16) & 0xff : '.',
+		    (tt >> 8) & 0xff ? (int)(tt >> 8) & 0xff : '.', tt & 0xff ? (int)tt & 0xff : '.', so / 4);
 	}
 }
 
@@ -321,6 +393,11 @@ main(int argc, char **argv)
 			o += snprintf(row + o, sizeof(row) - (size_t)o, " %d:%ld", s_attached[i], s_seen[i]);
 		}
 		out("%s", row);
+		static int tick;
+
+		if (tick++ % 3 == 1) {
+			census();
+		}
 	});
 	dispatch_resume(hb);
 	dispatch_main();
