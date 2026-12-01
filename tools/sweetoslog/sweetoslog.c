@@ -16,6 +16,7 @@
 #include <stdarg.h>
 #include <time.h>
 #include <signal.h>
+#include <sys/sysctl.h>
 #include <dlfcn.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -109,9 +110,21 @@ out(const char *fmt, ...)
 		win_start = now;
 		win_lines = 0;
 	}
-	if (++win_lines > 25) {
+	if (++win_lines > 60) {
 		s_dropped++;
 		return;
+	}
+	/* kernel patch 0452: kern.sweetulog prints the line through kernel printf (the USB log carries that reliably; console writes
+	 * stopped reaching the log, runs oslog4-7). The console below is only the fallback for a kernel without the sysctl. */
+	static int ulog_ok = 1;
+
+	if (ulog_ok) {
+		line[n - 1] = 0;        /* the kernel adds the newline */
+		if (sysctlbyname("kern.sweetulog", NULL, NULL, line, (size_t)n) == 0) {
+			return;
+		}
+		ulog_ok = 0;
+		line[n - 1] = '\n';
 	}
 	if (s_con < 0) {
 		s_con = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
