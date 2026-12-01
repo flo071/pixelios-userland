@@ -69,6 +69,7 @@ static uint32_t s_flags = OS_ACTIVITY_STREAM_PROCESS_ONLY | OS_ACTIVITY_STREAM_I
 static long s_max = 20000, s_lines;
 static int32_t s_attached[256];
 static int s_nattached;
+static volatile long s_seen[256], s_types_log, s_types_other, s_errs;   /* heartbeat counters */
 
 static bool
 attached(int32_t pid)
@@ -93,14 +94,29 @@ attach(int32_t pid, const char *name)
 	snprintf(label, sizeof(label), "%s", name);
 	char *lab = strdup(label);
 	os_activity_stream_t st = s_for_pid(pid, s_flags, ^bool (os_activity_stream_entry_t e, int err) {
+		{
+			int slot = -1;
+
+			for (int i = 0; i < s_nattached; i++) {
+				if (s_attached[i] == pid) {
+					slot = i;
+				}
+			}
+			if (slot >= 0) {
+				s_seen[slot]++;
+			}
+		}
 		if (err != 0 || e == NULL) {
+			s_errs++;
 			printf("OSLOG %s[%d]: stream error %d\n", lab, pid, err);
 			fflush(stdout);
 			return true;
 		}
 		if (e->type != OS_ACTIVITY_STREAM_TYPE_LOG_MESSAGE && e->type != OS_ACTIVITY_STREAM_TYPE_LEGACY_LOG_MESSAGE) {
+			s_types_other++;
 			return true;
 		}
+		s_types_log++;
 		if (s_lines >= s_max) {
 			if (s_lines++ == s_max) {
 				printf("OSLOG: line cap %ld reached\n", s_max);
@@ -179,5 +195,21 @@ main(int argc, char **argv)
 		}
 	});
 	dispatch_resume(t);
+	/* heartbeat (run oslog3: output stopped after ~1 min while the process kept using CPU): every 10 s, entries per attached pid,
+	 * log vs other entry types, stream errors and printed lines, on a queue of its own */
+	dispatch_source_t hb = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+
+	dispatch_source_set_timer(hb, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), 10 * NSEC_PER_SEC, NSEC_PER_SEC);
+	dispatch_source_set_event_handler(hb, ^{
+		char row[512];
+		int o = snprintf(row, sizeof(row), "OSLOG HB: log %ld other %ld errs %ld printed %ld |", s_types_log, s_types_other, s_errs, s_lines);
+
+		for (int i = 0; i < s_nattached && o < (int)sizeof(row) - 24; i++) {
+			o += snprintf(row + o, sizeof(row) - (size_t)o, " %d:%ld", s_attached[i], s_seen[i]);
+		}
+		printf("%s\n", row);
+		fflush(stdout);
+	});
+	dispatch_resume(hb);
 	dispatch_main();
 }
