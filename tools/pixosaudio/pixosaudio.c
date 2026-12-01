@@ -1,0 +1,434 @@
+/*
+ * PixOSAudio: an AudioServerPlugIn for the PixOS cheetah (Pixel 7 Pro) port. One device, "Speaker" (built-in transport, one stereo
+ * 48 kHz float32 output stream, a master volume), whose IO is discarded for now. Why: the oslog stream (run ulog1, 2026-12-01)
+ * shows mediaserverd's default virtual audio device without any active port ("Could not get active ports for audioDeviceID 0x41",
+ * "Error -1 getting output port ID"): there is no built-in output, so playback starts IO into nothing and the volume keys act on
+ * nothing. This device is the built-in output; it is the first step towards the real speaker (the AoC path) as well.
+ * Written from the public AudioServerPlugIn.h API (macOS SDK); no Apple sample code. Logs with CFLog ("PixOSAudio: ...") into mediaserverd's unified log.
+ */
+#include <CoreAudio/AudioServerPlugIn.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <mach/mach_time.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <string.h>
+
+#define PA_FACTORY  "6A0D8F3E-2C4B-4F71-9A1E-3B5C7D9E1F20"
+enum { kObjPlugIn = kAudioObjectPlugInObject, kObjDevice = 2, kObjStream = 3, kObjVolume = 4 };
+#define PA_RATE     48000.0
+#define PA_CH       2
+#define PA_ZTS      16384u          /* frames per zero-time-stamp period (a ring of this size in the IO model) */
+
+/* CFLog (CoreFoundation, writes to the unified log of the hosting mediaserverd, which tools/sweetoslog streams): os_log itself
+ * resolves to the deprecated _os_log_internal with this SDK/target pair */
+extern void CFLog(int32_t level, CFStringRef format, ...);
+static void
+pa_log(const char *fmt, ...)
+{
+	char b[300];
+	va_list ap;
+
+	va_start(ap, fmt);
+	vsnprintf(b, sizeof(b), fmt, ap);
+	va_end(ap);
+	CFLog(4, CFSTR("PixOSAudio: %s"), b);
+}
+static AudioServerPlugInHostRef pa_host;
+static pthread_mutex_t pa_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic uint32_t pa_refs = 1;
+static uint32_t pa_io_clients;
+static uint64_t pa_anchor, pa_period_ticks, pa_ts_count;
+static Float32 pa_volume = 0.7f;
+static uint64_t pa_frames_written;
+
+static AudioStreamBasicDescription
+pa_format(void)
+{
+	AudioStreamBasicDescription f = { 0 };
+
+	f.mSampleRate = PA_RATE;
+	f.mFormatID = kAudioFormatLinearPCM;
+	f.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagsNativeEndian | kAudioFormatFlagIsPacked;
+	f.mBytesPerPacket = 4 * PA_CH;
+	f.mFramesPerPacket = 1;
+	f.mBytesPerFrame = 4 * PA_CH;
+	f.mChannelsPerFrame = PA_CH;
+	f.mBitsPerChannel = 32;
+	return f;
+}
+
+/* ---- COM plumbing ---- */
+static HRESULT pa_QueryInterface(void *self, REFIID iid, LPVOID *out);
+static ULONG pa_AddRef(void *self);
+static ULONG pa_Release(void *self);
+static OSStatus pa_Initialize(AudioServerPlugInDriverRef d, AudioServerPlugInHostRef host);
+static OSStatus pa_CreateDevice(AudioServerPlugInDriverRef d, CFDictionaryRef desc, const AudioServerPlugInClientInfo *ci, AudioObjectID *out);
+static OSStatus pa_DestroyDevice(AudioServerPlugInDriverRef d, AudioObjectID dev);
+static OSStatus pa_AddDeviceClient(AudioServerPlugInDriverRef d, AudioObjectID dev, const AudioServerPlugInClientInfo *ci);
+static OSStatus pa_RemoveDeviceClient(AudioServerPlugInDriverRef d, AudioObjectID dev, const AudioServerPlugInClientInfo *ci);
+static OSStatus pa_PerformConfigChange(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt64 act, void *info);
+static OSStatus pa_AbortConfigChange(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt64 act, void *info);
+static Boolean pa_HasProperty(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid, const AudioObjectPropertyAddress *a);
+static OSStatus pa_IsPropertySettable(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid, const AudioObjectPropertyAddress *a, Boolean *out);
+static OSStatus pa_GetPropertyDataSize(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid, const AudioObjectPropertyAddress *a, UInt32 qs, const void *q, UInt32 *out);
+static OSStatus pa_GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid, const AudioObjectPropertyAddress *a, UInt32 qs, const void *q, UInt32 in, UInt32 *out, void *data);
+static OSStatus pa_SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid, const AudioObjectPropertyAddress *a, UInt32 qs, const void *q, UInt32 in, const void *data);
+static OSStatus pa_StartIO(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client);
+static OSStatus pa_StopIO(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client);
+static OSStatus pa_GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client, Float64 *st, UInt64 *ht, UInt64 *seed);
+static OSStatus pa_WillDoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client, UInt32 op, Boolean *will, Boolean *inplace);
+static OSStatus pa_BeginIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client, UInt32 op, UInt32 n, const AudioServerPlugInIOCycleInfo *ci);
+static OSStatus pa_DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev, AudioObjectID st, UInt32 client, UInt32 op, UInt32 n, const AudioServerPlugInIOCycleInfo *ci, void *main, void *sec);
+static OSStatus pa_EndIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client, UInt32 op, UInt32 n, const AudioServerPlugInIOCycleInfo *ci);
+
+static AudioServerPlugInDriverInterface pa_vtbl = {
+	NULL, pa_QueryInterface, pa_AddRef, pa_Release, pa_Initialize, pa_CreateDevice, pa_DestroyDevice, pa_AddDeviceClient,
+	pa_RemoveDeviceClient, pa_PerformConfigChange, pa_AbortConfigChange, pa_HasProperty, pa_IsPropertySettable,
+	pa_GetPropertyDataSize, pa_GetPropertyData, pa_SetPropertyData, pa_StartIO, pa_StopIO, pa_GetZeroTimeStamp,
+	pa_WillDoIOOperation, pa_BeginIOOperation, pa_DoIOOperation, pa_EndIOOperation
+};
+static AudioServerPlugInDriverInterface *pa_vtbl_ptr = &pa_vtbl;
+static AudioServerPlugInDriverRef pa_driver = &pa_vtbl_ptr;
+
+void *PixOSAudio_Create(CFAllocatorRef alloc, CFUUIDRef type);
+
+void *
+PixOSAudio_Create(CFAllocatorRef alloc, CFUUIDRef type)
+{
+	(void)alloc;
+	pa_log("factory called");
+	return CFEqual(type, kAudioServerPlugInTypeUUID) ? pa_driver : NULL;
+}
+
+static HRESULT
+pa_QueryInterface(void *self, REFIID iid, LPVOID *out)
+{
+	(void)self;
+	CFUUIDRef req = CFUUIDCreateFromUUIDBytes(NULL, iid);
+	HRESULT r = E_NOINTERFACE;
+
+	if (CFEqual(req, IUnknownUUID) || CFEqual(req, kAudioServerPlugInDriverInterfaceUUID)) {
+		atomic_fetch_add(&pa_refs, 1);
+		*out = pa_driver;
+		r = S_OK;
+	} else {
+		*out = NULL;
+	}
+	CFRelease(req);
+	return r;
+}
+
+static ULONG pa_AddRef(void *self) { (void)self; return atomic_fetch_add(&pa_refs, 1) + 1; }
+static ULONG pa_Release(void *self) { (void)self; return atomic_fetch_sub(&pa_refs, 1) - 1; }
+
+static OSStatus
+pa_Initialize(AudioServerPlugInDriverRef d, AudioServerPlugInHostRef host)
+{
+	(void)d;
+	pa_host = host;
+	mach_timebase_info_data_t tb;
+
+	mach_timebase_info(&tb);
+	pa_period_ticks = (uint64_t)((double)PA_ZTS / PA_RATE * 1e9 * tb.denom / tb.numer);
+	pa_log("Initialize (host %p, zts period %llu ticks)", host, pa_period_ticks);
+	return kAudioHardwareNoError;
+}
+
+static OSStatus pa_CreateDevice(AudioServerPlugInDriverRef d, CFDictionaryRef desc, const AudioServerPlugInClientInfo *ci, AudioObjectID *out) { (void)d; (void)desc; (void)ci; (void)out; return kAudioHardwareUnsupportedOperationError; }
+static OSStatus pa_DestroyDevice(AudioServerPlugInDriverRef d, AudioObjectID dev) { (void)d; (void)dev; return kAudioHardwareUnsupportedOperationError; }
+static OSStatus pa_AddDeviceClient(AudioServerPlugInDriverRef d, AudioObjectID dev, const AudioServerPlugInClientInfo *ci) { (void)d; pa_log("AddDeviceClient dev %u pid %d", dev, ci ? ci->mProcessID : -1); return 0; }
+static OSStatus pa_RemoveDeviceClient(AudioServerPlugInDriverRef d, AudioObjectID dev, const AudioServerPlugInClientInfo *ci) { (void)d; (void)dev; (void)ci; return 0; }
+static OSStatus pa_PerformConfigChange(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt64 act, void *info) { (void)d; (void)dev; (void)act; (void)info; return 0; }
+static OSStatus pa_AbortConfigChange(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt64 act, void *info) { (void)d; (void)dev; (void)act; (void)info; return 0; }
+
+/* ---- properties ---- */
+#define PA_RET(type, val) do { if (in < sizeof(type)) return kAudioHardwareBadPropertySizeError; *(type *)data = (val); *out = sizeof(type); return 0; } while (0)
+#define PA_SIZE(sz) do { *out = (UInt32)(sz); return 0; } while (0)
+
+static UInt32
+pa_size(AudioObjectID obj, const AudioObjectPropertyAddress *a)
+{
+	switch (a->mSelector) {
+	case kAudioObjectPropertyBaseClass: case kAudioObjectPropertyClass: return sizeof(AudioClassID);
+	case kAudioObjectPropertyOwner: return sizeof(AudioObjectID);
+	case kAudioObjectPropertyName: case kAudioObjectPropertyManufacturer: case kAudioDevicePropertyDeviceUID: case kAudioDevicePropertyModelUID:
+	case kAudioPlugInPropertyResourceBundle: return sizeof(CFStringRef);
+	case kAudioObjectPropertyOwnedObjects:
+		return obj == kObjPlugIn ? sizeof(AudioObjectID) : obj == kObjDevice ? 2 * sizeof(AudioObjectID) : 0;
+	case kAudioPlugInPropertyDeviceList: case kAudioPlugInPropertyTranslateUIDToDevice: return sizeof(AudioObjectID);
+	case kAudioDevicePropertyStreams: return a->mScope == kAudioObjectPropertyScopeInput ? 0 : sizeof(AudioObjectID);
+	case kAudioObjectPropertyControlList: return sizeof(AudioObjectID);
+	case kAudioDevicePropertyRelatedDevices: return sizeof(AudioObjectID);
+	case kAudioDevicePropertyNominalSampleRate: return sizeof(Float64);
+	case kAudioDevicePropertyAvailableNominalSampleRates: return sizeof(AudioValueRange);
+	case kAudioDevicePropertyPreferredChannelsForStereo: return 2 * sizeof(UInt32);
+	case kAudioStreamPropertyVirtualFormat: case kAudioStreamPropertyPhysicalFormat: return sizeof(AudioStreamBasicDescription);
+	case kAudioStreamPropertyAvailableVirtualFormats: case kAudioStreamPropertyAvailablePhysicalFormats: return sizeof(AudioStreamRangedDescription);
+	case kAudioLevelControlPropertyDecibelRange: return sizeof(AudioValueRange);
+	case kAudioLevelControlPropertyScalarValue: case kAudioLevelControlPropertyDecibelValue: return sizeof(Float32);
+	default: return sizeof(UInt32);
+	}
+}
+
+static Boolean
+pa_HasProperty(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid, const AudioObjectPropertyAddress *a)
+{
+	(void)d; (void)pid;
+	switch (obj) {
+	case kObjPlugIn:
+		switch (a->mSelector) {
+		case kAudioObjectPropertyBaseClass: case kAudioObjectPropertyClass: case kAudioObjectPropertyOwner: case kAudioObjectPropertyManufacturer:
+		case kAudioObjectPropertyOwnedObjects: case kAudioPlugInPropertyDeviceList: case kAudioPlugInPropertyTranslateUIDToDevice:
+		case kAudioPlugInPropertyResourceBundle: return true;
+		}
+		break;
+	case kObjDevice:
+		switch (a->mSelector) {
+		case kAudioObjectPropertyBaseClass: case kAudioObjectPropertyClass: case kAudioObjectPropertyOwner: case kAudioObjectPropertyName:
+		case kAudioObjectPropertyManufacturer: case kAudioObjectPropertyOwnedObjects: case kAudioDevicePropertyDeviceUID:
+		case kAudioDevicePropertyModelUID: case kAudioDevicePropertyTransportType: case kAudioDevicePropertyRelatedDevices:
+		case kAudioDevicePropertyClockDomain: case kAudioDevicePropertyDeviceIsAlive: case kAudioDevicePropertyDeviceIsRunning:
+		case kAudioDevicePropertyDeviceCanBeDefaultDevice: case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
+		case kAudioDevicePropertyLatency: case kAudioDevicePropertyStreams: case kAudioObjectPropertyControlList:
+		case kAudioDevicePropertySafetyOffset: case kAudioDevicePropertyNominalSampleRate: case kAudioDevicePropertyAvailableNominalSampleRates:
+		case kAudioDevicePropertyIsHidden: case kAudioDevicePropertyZeroTimeStampPeriod: case kAudioDevicePropertyPreferredChannelsForStereo:
+			return true;
+		}
+		break;
+	case kObjStream:
+		switch (a->mSelector) {
+		case kAudioObjectPropertyBaseClass: case kAudioObjectPropertyClass: case kAudioObjectPropertyOwner: case kAudioStreamPropertyIsActive:
+		case kAudioStreamPropertyDirection: case kAudioStreamPropertyTerminalType: case kAudioStreamPropertyStartingChannel:
+		case kAudioStreamPropertyLatency: case kAudioStreamPropertyVirtualFormat: case kAudioStreamPropertyPhysicalFormat:
+		case kAudioStreamPropertyAvailableVirtualFormats: case kAudioStreamPropertyAvailablePhysicalFormats: return true;
+		}
+		break;
+	case kObjVolume:
+		switch (a->mSelector) {
+		case kAudioObjectPropertyBaseClass: case kAudioObjectPropertyClass: case kAudioObjectPropertyOwner: case kAudioControlPropertyScope:
+		case kAudioControlPropertyElement: case kAudioLevelControlPropertyScalarValue: case kAudioLevelControlPropertyDecibelValue:
+		case kAudioLevelControlPropertyDecibelRange: return true;
+		}
+		break;
+	}
+	return false;
+}
+
+static OSStatus
+pa_IsPropertySettable(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid, const AudioObjectPropertyAddress *a, Boolean *out)
+{
+	if (!pa_HasProperty(d, obj, pid, a)) {
+		return kAudioHardwareUnknownPropertyError;
+	}
+	*out = (obj == kObjVolume && (a->mSelector == kAudioLevelControlPropertyScalarValue || a->mSelector == kAudioLevelControlPropertyDecibelValue)) ||
+	    (obj == kObjDevice && a->mSelector == kAudioDevicePropertyNominalSampleRate) ||
+	    (obj == kObjStream && (a->mSelector == kAudioStreamPropertyVirtualFormat || a->mSelector == kAudioStreamPropertyPhysicalFormat));
+	return 0;
+}
+
+static OSStatus
+pa_GetPropertyDataSize(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid, const AudioObjectPropertyAddress *a, UInt32 qs, const void *q, UInt32 *out)
+{
+	(void)qs; (void)q;
+	if (!pa_HasProperty(d, obj, pid, a)) {
+		return kAudioHardwareUnknownPropertyError;
+	}
+	PA_SIZE(pa_size(obj, a));
+}
+
+static Float32 pa_db(Float32 s) { return s <= 0.0001f ? -96.0f : 20.0f * __builtin_log10f(s); }
+
+static OSStatus
+pa_GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid, const AudioObjectPropertyAddress *a, UInt32 qs, const void *q, UInt32 in, UInt32 *out, void *data)
+{
+	if (!pa_HasProperty(d, obj, pid, a)) {
+		return kAudioHardwareUnknownPropertyError;
+	}
+	UInt32 sel = a->mSelector;
+
+	if (obj == kObjPlugIn) {
+		switch (sel) {
+		case kAudioObjectPropertyBaseClass: PA_RET(AudioClassID, kAudioObjectClassID);
+		case kAudioObjectPropertyClass: PA_RET(AudioClassID, kAudioPlugInClassID);
+		case kAudioObjectPropertyOwner: PA_RET(AudioObjectID, kAudioObjectUnknown);
+		case kAudioObjectPropertyManufacturer: PA_RET(CFStringRef, CFSTR("PixOS"));
+		case kAudioObjectPropertyOwnedObjects: case kAudioPlugInPropertyDeviceList: PA_RET(AudioObjectID, kObjDevice);
+		case kAudioPlugInPropertyTranslateUIDToDevice:
+			PA_RET(AudioObjectID, (qs == sizeof(CFStringRef) && CFEqual(*(const CFStringRef *)q, CFSTR("PixOSSpeaker_UID"))) ? kObjDevice : kAudioObjectUnknown);
+		case kAudioPlugInPropertyResourceBundle: PA_RET(CFStringRef, CFSTR(""));
+		}
+	} else if (obj == kObjDevice) {
+		switch (sel) {
+		case kAudioObjectPropertyBaseClass: PA_RET(AudioClassID, kAudioObjectClassID);
+		case kAudioObjectPropertyClass: PA_RET(AudioClassID, kAudioDeviceClassID);
+		case kAudioObjectPropertyOwner: PA_RET(AudioObjectID, kObjPlugIn);
+		case kAudioObjectPropertyName: PA_RET(CFStringRef, CFSTR("Speaker"));
+		case kAudioObjectPropertyManufacturer: PA_RET(CFStringRef, CFSTR("PixOS"));
+		case kAudioDevicePropertyDeviceUID: PA_RET(CFStringRef, CFSTR("PixOSSpeaker_UID"));
+		case kAudioDevicePropertyModelUID: PA_RET(CFStringRef, CFSTR("PixOSSpeaker_Model"));
+		case kAudioObjectPropertyOwnedObjects:
+			if (in < 2 * sizeof(AudioObjectID)) {
+				return kAudioHardwareBadPropertySizeError;
+			}
+			((AudioObjectID *)data)[0] = kObjStream;
+			((AudioObjectID *)data)[1] = kObjVolume;
+			*out = 2 * sizeof(AudioObjectID);
+			return 0;
+		case kAudioDevicePropertyTransportType: PA_RET(UInt32, kAudioDeviceTransportTypeBuiltIn);
+		case kAudioDevicePropertyRelatedDevices: PA_RET(AudioObjectID, kObjDevice);
+		case kAudioDevicePropertyClockDomain: PA_RET(UInt32, 0);
+		case kAudioDevicePropertyDeviceIsAlive: PA_RET(UInt32, 1);
+		case kAudioDevicePropertyDeviceIsRunning: PA_RET(UInt32, pa_io_clients > 0);
+		case kAudioDevicePropertyDeviceCanBeDefaultDevice: case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
+			PA_RET(UInt32, a->mScope != kAudioObjectPropertyScopeInput);
+		case kAudioDevicePropertyLatency: case kAudioDevicePropertySafetyOffset: PA_RET(UInt32, 0);
+		case kAudioDevicePropertyStreams:
+			if (a->mScope == kAudioObjectPropertyScopeInput) {
+				*out = 0;
+				return 0;
+			}
+			PA_RET(AudioObjectID, kObjStream);
+		case kAudioObjectPropertyControlList: PA_RET(AudioObjectID, kObjVolume);
+		case kAudioDevicePropertyNominalSampleRate: PA_RET(Float64, PA_RATE);
+		case kAudioDevicePropertyAvailableNominalSampleRates: { AudioValueRange r = { PA_RATE, PA_RATE }; PA_RET(AudioValueRange, r); }
+		case kAudioDevicePropertyIsHidden: PA_RET(UInt32, 0);
+		case kAudioDevicePropertyZeroTimeStampPeriod: PA_RET(UInt32, PA_ZTS);
+		case kAudioDevicePropertyPreferredChannelsForStereo:
+			if (in < 2 * sizeof(UInt32)) {
+				return kAudioHardwareBadPropertySizeError;
+			}
+			((UInt32 *)data)[0] = 1;
+			((UInt32 *)data)[1] = 2;
+			*out = 2 * sizeof(UInt32);
+			return 0;
+		}
+	} else if (obj == kObjStream) {
+		switch (sel) {
+		case kAudioObjectPropertyBaseClass: PA_RET(AudioClassID, kAudioObjectClassID);
+		case kAudioObjectPropertyClass: PA_RET(AudioClassID, kAudioStreamClassID);
+		case kAudioObjectPropertyOwner: PA_RET(AudioObjectID, kObjDevice);
+		case kAudioStreamPropertyIsActive: PA_RET(UInt32, 1);
+		case kAudioStreamPropertyDirection: PA_RET(UInt32, 0);
+		case kAudioStreamPropertyTerminalType: PA_RET(UInt32, kAudioStreamTerminalTypeSpeaker);
+		case kAudioStreamPropertyStartingChannel: PA_RET(UInt32, 1);
+		case kAudioStreamPropertyLatency: PA_RET(UInt32, 0);
+		case kAudioStreamPropertyVirtualFormat: case kAudioStreamPropertyPhysicalFormat: PA_RET(AudioStreamBasicDescription, pa_format());
+		case kAudioStreamPropertyAvailableVirtualFormats: case kAudioStreamPropertyAvailablePhysicalFormats: {
+			AudioStreamRangedDescription r = { pa_format(), { PA_RATE, PA_RATE } };
+			PA_RET(AudioStreamRangedDescription, r);
+		}
+		}
+	} else if (obj == kObjVolume) {
+		switch (sel) {
+		case kAudioObjectPropertyBaseClass: PA_RET(AudioClassID, kAudioLevelControlClassID);
+		case kAudioObjectPropertyClass: PA_RET(AudioClassID, kAudioVolumeControlClassID);
+		case kAudioObjectPropertyOwner: PA_RET(AudioObjectID, kObjDevice);
+		case kAudioControlPropertyScope: PA_RET(AudioObjectPropertyScope, kAudioObjectPropertyScopeOutput);
+		case kAudioControlPropertyElement: PA_RET(AudioObjectPropertyElement, kAudioObjectPropertyElementMain);
+		case kAudioLevelControlPropertyScalarValue: PA_RET(Float32, pa_volume);
+		case kAudioLevelControlPropertyDecibelValue: PA_RET(Float32, pa_db(pa_volume));
+		case kAudioLevelControlPropertyDecibelRange: { AudioValueRange r = { -96.0, 0.0 }; PA_RET(AudioValueRange, r); }
+		}
+	}
+	return kAudioHardwareUnknownPropertyError;
+}
+
+static OSStatus
+pa_SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid, const AudioObjectPropertyAddress *a, UInt32 qs, const void *q, UInt32 in, const void *data)
+{
+	(void)d; (void)qs; (void)q;
+	if (obj == kObjVolume && (a->mSelector == kAudioLevelControlPropertyScalarValue || a->mSelector == kAudioLevelControlPropertyDecibelValue) && in >= sizeof(Float32)) {
+		Float32 v = *(const Float32 *)data;
+
+		if (a->mSelector == kAudioLevelControlPropertyDecibelValue) {
+			v = v <= -96.0f ? 0.0f : __builtin_powf(10.0f, v / 20.0f);
+		}
+		pa_volume = v < 0 ? 0 : v > 1 ? 1 : v;
+		pa_log("volume set to %.3f by pid %d", (double)pa_volume, pid);
+		AudioObjectPropertyAddress ch[2] = { { kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
+		                                     { kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain } };
+		if (pa_host != NULL) {
+			pa_host->PropertiesChanged(pa_host, kObjVolume, 2, ch);
+		}
+		return 0;
+	}
+	if ((obj == kObjDevice && a->mSelector == kAudioDevicePropertyNominalSampleRate) ||
+	    (obj == kObjStream && (a->mSelector == kAudioStreamPropertyVirtualFormat || a->mSelector == kAudioStreamPropertyPhysicalFormat))) {
+		return 0;       /* one fixed format: accepted as is */
+	}
+	pa_log("SetPropertyData obj %u sel '%.4s' refused", obj, (const char *)&a->mSelector);
+	return kAudioHardwareUnknownPropertyError;
+}
+
+/* ---- IO ---- */
+static OSStatus
+pa_StartIO(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client)
+{
+	(void)d; (void)dev;
+	pthread_mutex_lock(&pa_lock);
+	if (pa_io_clients++ == 0) {
+		pa_anchor = mach_absolute_time();
+		pa_ts_count = 0;
+	}
+	pthread_mutex_unlock(&pa_lock);
+	pa_log("StartIO client %u (running %u)", client, pa_io_clients);
+	return 0;
+}
+
+static OSStatus
+pa_StopIO(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client)
+{
+	(void)d; (void)dev;
+	pthread_mutex_lock(&pa_lock);
+	if (pa_io_clients > 0) {
+		pa_io_clients--;
+	}
+	pthread_mutex_unlock(&pa_lock);
+	pa_log("StopIO client %u (running %u, frames written so far %llu)", client, pa_io_clients, pa_frames_written);
+	return 0;
+}
+
+static OSStatus
+pa_GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client, Float64 *st, UInt64 *ht, UInt64 *seed)
+{
+	(void)d; (void)dev; (void)client;
+	uint64_t now = mach_absolute_time();
+
+	pthread_mutex_lock(&pa_lock);
+	while (pa_anchor + (pa_ts_count + 1) * pa_period_ticks <= now) {
+		pa_ts_count++;
+	}
+	*st = (Float64)(pa_ts_count * PA_ZTS);
+	*ht = pa_anchor + pa_ts_count * pa_period_ticks;
+	*seed = 1;
+	pthread_mutex_unlock(&pa_lock);
+	return 0;
+}
+
+static OSStatus
+pa_WillDoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client, UInt32 op, Boolean *will, Boolean *inplace)
+{
+	(void)d; (void)dev; (void)client;
+	*will = op == kAudioServerPlugInIOOperationWriteMix;
+	*inplace = true;
+	return 0;
+}
+
+static OSStatus pa_BeginIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client, UInt32 op, UInt32 n, const AudioServerPlugInIOCycleInfo *ci) { (void)d; (void)dev; (void)client; (void)op; (void)n; (void)ci; return 0; }
+
+static OSStatus
+pa_DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev, AudioObjectID st, UInt32 client, UInt32 op, UInt32 n, const AudioServerPlugInIOCycleInfo *ci, void *main, void *sec)
+{
+	(void)d; (void)dev; (void)st; (void)client; (void)ci; (void)main; (void)sec;
+	if (op == kAudioServerPlugInIOOperationWriteMix) {
+		if (pa_frames_written == 0) {
+			pa_log("first WriteMix (%u frames): audio reaches the device (discarded for now)", n);
+		}
+		pa_frames_written += n;
+	}
+	return 0;
+}
+
+static OSStatus pa_EndIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client, UInt32 op, UInt32 n, const AudioServerPlugInIOCycleInfo *ci) { (void)d; (void)dev; (void)client; (void)op; (void)n; (void)ci; return 0; }

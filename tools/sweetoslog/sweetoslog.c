@@ -110,7 +110,7 @@ out(const char *fmt, ...)
 		win_start = now;
 		win_lines = 0;
 	}
-	if (++win_lines > 60) {
+	if (++win_lines > 95) {
 		s_dropped++;
 		return;
 	}
@@ -205,6 +205,13 @@ attach(int32_t pid, const char *name)
 		 * +64/+72 faulted, run oslog2) */
 		char *m = s_copy_fmt(&e->log_message);
 
+		/* mediaserverd's process-state chatter and a repeating HAL error hid the routing lines (run ulog1: 7146 lines dropped) */
+		if (m != NULL && strcmp(lab, "mediaserverd") == 0 && (strstr(m, "state update") != NULL || strstr(m, "Update skipped") != NULL ||
+		    strstr(m, "Update delivered") != NULL || strstr(m, "Hit the server") != NULL || strstr(m, "HALS_AHPPlugIn.cpp:117") != NULL ||
+		    strstr(m, "RBSProcess") != NULL || strstr(m, "Received state update") != NULL)) {
+			free(m);
+			return true;
+		}
 		/* bluetoothd is chatty (862 of 1489 lines in run oslog5): keep only its audio lines */
 		if (m != NULL && strcmp(lab, "bluetoothd") == 0 && strcasestr(m, "a2dp") == NULL && strcasestr(m, "avdtp") == NULL &&
 		    strcasestr(m, "audio") == NULL && strcasestr(m, "codec") == NULL && strcasestr(m, "stream") == NULL &&

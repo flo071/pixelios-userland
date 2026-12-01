@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key><string>en</string>
+	<key>CFBundleExecutable</key><string>PixOSAudio</string>
+	<key>CFBundleIdentifier</key><string>com.pixos.audio.PixOSAudio</string>
+	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+	<key>CFBundleName</key><string>PixOSAudio</string>
+	<key>CFBundlePackageType</key><string>BNDL</string>
+	<key>CFBundleShortVersionString</key><string>0.1</string>
+	<key>CFBundleVersion</key><string>1</string>
+	<key>CFPlugInFactories</key>
+	<dict><key>6A0D8F3E-2C4B-4F71-9A1E-3B5C7D9E1F20</key><string>PixOSAudio_Create</string></dict>
+	<key>CFPlugInTypes</key>
+	<dict><key>443ABAB8-E7B3-491A-B985-BEB9187030DB</key><array><string>6A0D8F3E-2C4B-4F71-9A1E-3B5C7D9E1F20</string></array></dict>
+</dict>
+</plist>
