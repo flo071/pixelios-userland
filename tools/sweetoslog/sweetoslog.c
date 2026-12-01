@@ -14,6 +14,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <time.h>
 #include <dlfcn.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -97,6 +98,20 @@ out(const char *fmt, ...)
 		n = (int)sizeof(line) - 2;
 	}
 	line[n++] = '\n';
+	/* rate limit (run oslog5: the console stopped taking our writes for good after ~1500 lines in the first seconds while other writers
+	 * went on): at most 25 lines per second, the rest dropped and counted */
+	static uint64_t win_start;
+	static int win_lines;
+	uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+
+	if (now - win_start >= 1000000000ull) {
+		win_start = now;
+		win_lines = 0;
+	}
+	if (++win_lines > 25) {
+		s_dropped++;
+		return;
+	}
 	if (s_con < 0) {
 		s_con = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
 	}
@@ -175,6 +190,14 @@ attach(int32_t pid, const char *name)
 		/* only the formatted text: the subsystem/category offsets inside os_log_message_s are not known for iOS 16 (reading them at
 		 * +64/+72 faulted, run oslog2) */
 		char *m = s_copy_fmt(&e->log_message);
+
+		/* bluetoothd is chatty (862 of 1489 lines in run oslog5): keep only its audio lines */
+		if (m != NULL && strcmp(lab, "bluetoothd") == 0 && strcasestr(m, "a2dp") == NULL && strcasestr(m, "avdtp") == NULL &&
+		    strcasestr(m, "audio") == NULL && strcasestr(m, "codec") == NULL && strcasestr(m, "stream") == NULL &&
+		    strcasestr(m, "route") == NULL && strcasestr(m, "sbc") == NULL && strcasestr(m, "aac") == NULL) {
+			free(m);
+			return true;
+		}
 
 		out("OSLOG %s[%d] %.400s", lab, pid, m ? m : "(no text)");
 		free(m);
