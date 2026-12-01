@@ -11,6 +11,9 @@
  * Read-only: it only receives log messages. Diagnostics for the cheetah (Pixel 7 Pro) port, source only (no prebuilt binary in git).
  */
 #include <dispatch/dispatch.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
 #include <dlfcn.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -71,6 +74,52 @@ static int32_t s_attached[256];
 static int s_nattached;
 static volatile long s_seen[256], s_types_log, s_types_other, s_errs;   /* heartbeat counters */
 
+
+/* Output (run oslog4: printf to the launchd-provided stdout stopped for good after ~500 lines, the 10 s heartbeat never printed while
+ * the process lived, so a console write blocked and every later printf waited on the stdio lock). Every line now goes through one
+ * non-blocking write(2) to our own /dev/console fd: on EAGAIN it retries for at most ~20 ms, then drops the line and counts it. */
+static int s_con = -1;
+static volatile long s_dropped;
+
+static void
+out(const char *fmt, ...)
+{
+	char line[600];
+	va_list ap;
+
+	va_start(ap, fmt);
+	int n = vsnprintf(line, sizeof(line) - 1, fmt, ap);
+	va_end(ap);
+	if (n < 0) {
+		return;
+	}
+	if (n > (int)sizeof(line) - 2) {
+		n = (int)sizeof(line) - 2;
+	}
+	line[n++] = '\n';
+	if (s_con < 0) {
+		s_con = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
+	}
+	int fd = s_con >= 0 ? s_con : 1;
+	size_t off = 0;
+
+	for (int tries = 0; off < (size_t)n && tries < 20; ) {
+		ssize_t w = write(fd, line + off, (size_t)n - off);
+
+		if (w > 0) {
+			off += (size_t)w;
+		} else if (w < 0 && (errno == EAGAIN || errno == EINTR)) {
+			tries++;
+			usleep(1000);
+		} else {
+			break;
+		}
+	}
+	if (off < (size_t)n) {
+		s_dropped++;
+	}
+}
+
 static bool
 attached(int32_t pid)
 {
@@ -108,8 +157,7 @@ attach(int32_t pid, const char *name)
 		}
 		if (err != 0 || e == NULL) {
 			s_errs++;
-			printf("OSLOG %s[%d]: stream error %d\n", lab, pid, err);
-			fflush(stdout);
+			out("OSLOG %s[%d]: stream error %d", lab, pid, err);
 			return true;
 		}
 		if (e->type != OS_ACTIVITY_STREAM_TYPE_LOG_MESSAGE && e->type != OS_ACTIVITY_STREAM_TYPE_LEGACY_LOG_MESSAGE) {
@@ -119,9 +167,8 @@ attach(int32_t pid, const char *name)
 		s_types_log++;
 		if (s_lines >= s_max) {
 			if (s_lines++ == s_max) {
-				printf("OSLOG: line cap %ld reached\n", s_max);
-				fflush(stdout);
-			}
+				out("OSLOG: line cap %ld reached", s_max);
+				}
 			return true;
 		}
 		s_lines++;
@@ -129,19 +176,16 @@ attach(int32_t pid, const char *name)
 		 * +64/+72 faulted, run oslog2) */
 		char *m = s_copy_fmt(&e->log_message);
 
-		printf("OSLOG %s[%d] %.400s\n", lab, pid, m ? m : "(no text)");
-		fflush(stdout);
+		out("OSLOG %s[%d] %.400s", lab, pid, m ? m : "(no text)");
 		free(m);
 		return true;
 	});
 	if (st == NULL) {
-		printf("OSLOG GAP: os_activity_stream_for_pid(%d %s) returned NULL (entitlement or diagnosticd?)\n", pid, name);
-		fflush(stdout);
+		out("OSLOG GAP: os_activity_stream_for_pid(%d %s) returned NULL (entitlement or diagnosticd?)", pid, name);
 		return;
 	}
 	s_resume(st);
-	printf("OSLOG: attached %s pid %d\n", name, pid);
-	fflush(stdout);
+	out("OSLOG: attached %s pid %d", name, pid);
 }
 
 int
@@ -149,7 +193,6 @@ main(int argc, char **argv)
 {
 	int a = 1;
 
-	setvbuf(stdout, NULL, _IOLBF, 0);
 	for (; a < argc && argv[a][0] == '-'; a++) {
 		if (strcmp(argv[a], "-d") == 0) {
 			s_flags |= OS_ACTIVITY_STREAM_DEBUG;
@@ -158,7 +201,7 @@ main(int argc, char **argv)
 		}
 	}
 	if (a >= argc) {
-		printf("usage: sweetoslog [-d] [-n MAX] NAME...\n");
+		out("usage: sweetoslog [-d] [-n MAX] NAME...");
 		return 2;
 	}
 	void *h = dlopen("/System/Library/PrivateFrameworks/LoggingSupport.framework/LoggingSupport", RTLD_NOW);
@@ -167,11 +210,11 @@ main(int argc, char **argv)
 	s_resume = (stream_resume_f)dlsym(h ? h : RTLD_DEFAULT, "os_activity_stream_resume");
 	s_copy_fmt = (copy_fmt_f)dlsym(h ? h : RTLD_DEFAULT, "os_log_copy_formatted_message");
 	if (s_for_pid == NULL || s_resume == NULL || s_copy_fmt == NULL) {
-		printf("OSLOG GAP: LoggingSupport %s, os_activity_stream_for_pid %p resume %p os_log_copy_formatted_message %p\n",
+		out("OSLOG GAP: LoggingSupport %s, os_activity_stream_for_pid %p resume %p os_log_copy_formatted_message %p",
 		    h ? "loaded" : dlerror(), (void *)s_for_pid, (void *)s_resume, (void *)s_copy_fmt);
 		return 1;
 	}
-	printf("OSLOG: sweetoslog up, %d names, flags %#x, cap %ld lines\n", argc - a, s_flags, s_max);
+	out("OSLOG: sweetoslog up, %d names, flags %#x, cap %ld lines", argc - a, s_flags, s_max);
 	char **names = argv + a;
 	int nnames = argc - a;
 	dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
@@ -202,13 +245,12 @@ main(int argc, char **argv)
 	dispatch_source_set_timer(hb, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), 10 * NSEC_PER_SEC, NSEC_PER_SEC);
 	dispatch_source_set_event_handler(hb, ^{
 		char row[512];
-		int o = snprintf(row, sizeof(row), "OSLOG HB: log %ld other %ld errs %ld printed %ld |", s_types_log, s_types_other, s_errs, s_lines);
+		int o = snprintf(row, sizeof(row), "OSLOG HB: log %ld other %ld errs %ld printed %ld dropped %ld |", s_types_log, s_types_other, s_errs, s_lines, s_dropped);
 
 		for (int i = 0; i < s_nattached && o < (int)sizeof(row) - 24; i++) {
 			o += snprintf(row + o, sizeof(row) - (size_t)o, " %d:%ld", s_attached[i], s_seen[i]);
 		}
-		printf("%s\n", row);
-		fflush(stdout);
+		out("%s", row);
 	});
 	dispatch_resume(hb);
 	dispatch_main();
