@@ -4,6 +4,10 @@
  * shows mediaserverd's default virtual audio device without any active port ("Could not get active ports for audioDeviceID 0x41",
  * "Error -1 getting output port ID"): there is no built-in output, so playback starts IO into nothing and the volume keys act on
  * nothing. This device is the built-in output; it is the first step towards the real speaker (the AoC path) as well.
+ * The device UID is exactly "Speaker": VirtualAudio's device factory (VirtualAudio.plugin, iOS 16.7.16 iPhone10,3, fn 0x21ebc8)
+ * classifies built-in devices by an exact UID compare ("Codec", "Speaker", ...; "Speaker" -> Device_Speaker -> port 'pspk') and
+ * has no case for transport 'bltn', so "PixOSSpeaker_UID" was skipped ("PhysicalDevice to add could not be created", INFO level)
+ * and no route existed (run pa3: "Route change failed: nort."). Static RE 2026-12-03, not yet confirmed on the phone.
  * Written from the public AudioServerPlugIn.h API (macOS SDK); no Apple sample code. Logs with CFLog ("PixOSAudio: ...") into mediaserverd's unified log.
  */
 #include <CoreAudio/AudioServerPlugIn.h>
@@ -20,6 +24,8 @@ enum { kObjPlugIn = kAudioObjectPlugInObject, kObjDevice = 2, kObjStream = 3, kO
 #define PA_RATE     48000.0
 #define PA_CH       2
 #define PA_ZTS      16384u          /* frames per zero-time-stamp period (a ring of this size in the IO model) */
+
+#define PA_UID "Speaker"
 
 /* CFLog (CoreFoundation, writes to the unified log of the hosting mediaserverd, which tools/sweetoslog streams): os_log itself
  * resolves to the deprecated _os_log_internal with this SDK/target pair */
@@ -256,7 +262,7 @@ pa_GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid, c
 		case kAudioObjectPropertyManufacturer: PA_RET(CFStringRef, CFSTR("PixOS"));
 		case kAudioObjectPropertyOwnedObjects: case kAudioPlugInPropertyDeviceList: PA_RET(AudioObjectID, kObjDevice);
 		case kAudioPlugInPropertyTranslateUIDToDevice:
-			PA_RET(AudioObjectID, (qs == sizeof(CFStringRef) && CFEqual(*(const CFStringRef *)q, CFSTR("PixOSSpeaker_UID"))) ? kObjDevice : kAudioObjectUnknown);
+			PA_RET(AudioObjectID, (qs == sizeof(CFStringRef) && CFEqual(*(const CFStringRef *)q, CFSTR(PA_UID))) ? kObjDevice : kAudioObjectUnknown);
 		case kAudioPlugInPropertyResourceBundle: PA_RET(CFStringRef, CFSTR(""));
 		}
 	} else if (obj == kObjDevice) {
@@ -266,7 +272,7 @@ pa_GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid, c
 		case kAudioObjectPropertyOwner: PA_RET(AudioObjectID, kObjPlugIn);
 		case kAudioObjectPropertyName: PA_RET(CFStringRef, CFSTR("Speaker"));
 		case kAudioObjectPropertyManufacturer: PA_RET(CFStringRef, CFSTR("PixOS"));
-		case kAudioDevicePropertyDeviceUID: PA_RET(CFStringRef, CFSTR("PixOSSpeaker_UID"));
+		case kAudioDevicePropertyDeviceUID: PA_RET(CFStringRef, CFSTR(PA_UID));
 		case kAudioDevicePropertyModelUID: PA_RET(CFStringRef, CFSTR("PixOSSpeaker_Model"));
 		case kAudioObjectPropertyOwnedObjects:
 			if (in < 2 * sizeof(AudioObjectID)) {
