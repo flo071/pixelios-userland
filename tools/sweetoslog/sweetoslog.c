@@ -296,7 +296,16 @@ attach(int32_t pid, const char *name)
 		/* bluetoothd is chatty (862 of 1489 lines in run oslog5): keep only its audio lines */
 		if (m != NULL && strcmp(lab, "bluetoothd") == 0 && strcasestr(m, "a2dp") == NULL && strcasestr(m, "avdtp") == NULL &&
 		    strcasestr(m, "audio") == NULL && strcasestr(m, "codec") == NULL && strcasestr(m, "stream") == NULL &&
-		    strcasestr(m, "route") == NULL && strcasestr(m, "sbc") == NULL && strcasestr(m, "aac") == NULL) {
+		    strcasestr(m, "route") == NULL && strcasestr(m, "sbc") == NULL && strcasestr(m, "aac") == NULL &&
+		    /* run pa8: A2DP never came up (no AVDTP, phpB "destination is connected: 0"); keep connection/profile decisions */
+		    strcasestr(m, "profile") == NULL && strcasestr(m, "connect") == NULL && strcasestr(m, "l2cap") == NULL &&
+		    strcasestr(m, "airpods") == NULL && strcasestr(m, "e5:f1") == NULL && strcasestr(m, "owner") == NULL) {
+			free(m);
+			return true;
+		}
+		/* bluetoothd's XPC session chatter (pa5: 310x BTAudio.xpc reject lines) */
+		if (m != NULL && strcmp(lab, "bluetoothd") == 0 && (strstr(m, "MBFramework XPC message") != NULL ||
+		    strstr(m, "AudioDeviceManager received new xpc") != NULL || strstr(m, "AudioDeviceManager removing xpc") != NULL)) {
 			free(m);
 			return true;
 		}
@@ -305,7 +314,8 @@ attach(int32_t pid, const char *name)
 		s_prio = m != NULL && (strstr(m, "PixOSAudio") != NULL || strstr(m, "VirtualAudio_PlugIn") != NULL || strstr(m, "AQMEIO_HAL") != NULL ||
 		    strstr(m, "LoadPlugIns") != NULL || strstr(m, "PredictedRout") != NULL || strstr(m, "RoutingManager") != NULL ||
 		    strstr(m, "Port_Bluetooth") != NULL || strstr(m, "Device_Bluetooth") != NULL || strstr(m, "pixtone") != NULL ||
-		    strstr(m, "cmsSetIsActive") != NULL);
+		    strstr(m, "cmsSetIsActive") != NULL ||
+		    (strcmp(lab, "bluetoothd") == 0 && (strcasestr(m, "a2dp") != NULL || strcasestr(m, "avdtp") != NULL)));
 		out("OSLOG %s[%d] %.400s", lab, pid, m ? m : "(no text)");
 		s_prio = 0;
 		free(m);
