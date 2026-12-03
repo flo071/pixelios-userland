@@ -13,10 +13,19 @@
  * VirtualAudio.plugin, SystemSettingsManager_Aspen::UpdateRingerSwitchState); the phone has no switch and run pa7 showed
  * "Culling route connection because ringer switch is off ... 'pspk'". With RING=1 (default) pixtone sets the state to 1 (ringer on)
  * and posts the notification at start and before every cycle, logging the state it found.
- * Usage: pixtone [DELAY [PERIOD [DUR [RING]]]]   (defaults 90 30 5 1)
+ *
+ * Trace (TRACE=1, default 0): VirtualAudio's routing decisions ("Attempting to build concrete route(s)", "Searching AbstractRoute")
+ * are gated by per-logger levels from CFPreferences domain com.apple.coreaudio (keys traceroutingmanager, traceroutingutilities,
+ * tracerouting; level >= 6 needed, string "minutiae" = 6), not by the os_log level (static RE of VirtualAudio.plugin 2026-12-03,
+ * loggers built by fn 0x1fb218, prefs read at 0x3f1924; mediaserverd re-syncs prefs on SIGHUP, handler 0x3f1890). With TRACE=1
+ * pixtone sets those keys for user mobile (mediaserverd's user) and sends SIGHUP to mediaserverd. The keys stay on userdata;
+ * TRACE=2 removes them again.
+ * Usage: pixtone [DELAY [PERIOD [DUR [RING [TRACE]]]]]   (defaults 90 30 5 1 0)
  */
 #include <dlfcn.h>
 #include <notify.h>
+#include <libproc.h>
+#include <signal.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -106,6 +115,41 @@ ringer(int set)
 	return st;
 }
 
+/* set (on=1) or remove (on=0) the routing trace keys in com.apple.coreaudio for user mobile, then SIGHUP mediaserverd */
+static void
+trace(int on)
+{
+	void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_NOW);
+	CFStringRef (*mk)(CFAllocatorRef, const char *, CFStringEncoding) = dlsym(cf ? cf : RTLD_DEFAULT, "CFStringCreateWithCString");
+	void (*setv)(CFStringRef, CFPropertyListRef, CFStringRef, CFStringRef, CFStringRef) = dlsym(cf ? cf : RTLD_DEFAULT, "CFPreferencesSetValue");
+	Boolean (*sync)(CFStringRef, CFStringRef, CFStringRef) = dlsym(cf ? cf : RTLD_DEFAULT, "CFPreferencesSynchronize");
+	CFStringRef *anyhost = dlsym(cf ? cf : RTLD_DEFAULT, "kCFPreferencesAnyHost");
+	static const char *keys[] = { "traceroutingmanager", "traceroutingutilities", "tracerouting" };
+
+	if (mk == NULL || setv == NULL || sync == NULL || anyhost == NULL) {
+		out("trace GAP: CoreFoundation %p", cf);
+		return;
+	}
+	CFStringRef app = mk(NULL, "com.apple.coreaudio", kCFStringEncodingUTF8), user = mk(NULL, "mobile", kCFStringEncodingUTF8);
+	CFStringRef val = mk(NULL, "minutiae", kCFStringEncodingUTF8);
+
+	for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+		setv(mk(NULL, keys[i], kCFStringEncodingUTF8), on ? val : NULL, app, user, *anyhost);
+	}
+	int ok = sync(app, user, *anyhost);
+	pid_t pids[2048];
+	int n = proc_listallpids(pids, sizeof(pids)), hup = 0;
+
+	for (int i = 0; i < n; i++) {
+		char name[64] = "";
+
+		if (proc_name(pids[i], name, sizeof(name)) > 0 && strcmp(name, "mediaserverd") == 0) {
+			hup = kill(pids[i], SIGHUP) == 0 ? pids[i] : -pids[i];
+		}
+	}
+	out("trace %s: com.apple.coreaudio (mobile) sync %d, SIGHUP mediaserverd %d", on ? "on" : "off", ok, hup);
+}
+
 #define RATE 44100.0
 static double s_phase;
 
@@ -136,7 +180,7 @@ int
 main(int argc, char **argv)
 {
 	int delay = argc > 1 ? atoi(argv[1]) : 90, period = argc > 2 ? atoi(argv[2]) : 30, dur = argc > 3 ? atoi(argv[3]) : 5;
-	int ring = argc > 4 ? atoi(argv[4]) : 1;
+	int ring = argc > 4 ? atoi(argv[4]) : 1, tr = argc > 5 ? atoi(argv[5]) : 0;
 	void *objc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_NOW);
 	void *avf = dlopen("/System/Library/Frameworks/AVFAudio.framework/AVFAudio", RTLD_NOW);
 	void *atb = dlopen("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", RTLD_NOW);
@@ -161,6 +205,9 @@ main(int argc, char **argv)
 		return 1;
 	}
 	out("ringer state at start %llu", (unsigned long long)ringer(ring));
+	if (tr == 1 || tr == 2) {
+		trace(tr == 1);
+	}
 	sleep((unsigned)delay);
 	id session = MSG0(id, p_getClass("AVAudioSession"), "sharedInstance");
 	id err = NULL;
