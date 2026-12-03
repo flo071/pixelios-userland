@@ -124,6 +124,8 @@ trace(int on)
 	void (*setv)(CFStringRef, CFPropertyListRef, CFStringRef, CFStringRef, CFStringRef) = dlsym(cf ? cf : RTLD_DEFAULT, "CFPreferencesSetValue");
 	Boolean (*sync)(CFStringRef, CFStringRef, CFStringRef) = dlsym(cf ? cf : RTLD_DEFAULT, "CFPreferencesSynchronize");
 	CFStringRef *anyhost = dlsym(cf ? cf : RTLD_DEFAULT, "kCFPreferencesAnyHost");
+	/* run pa9: all three at minutiae made mediaserverd log ~450000 lines in 5 min (database dumps), the USB log kept ~2% and lost
+	 * the activation lines; only traceroutingmanager is set now, the other two are removed */
 	static const char *keys[] = { "traceroutingmanager", "traceroutingutilities", "tracerouting" };
 
 	if (mk == NULL || setv == NULL || sync == NULL || anyhost == NULL) {
@@ -134,7 +136,7 @@ trace(int on)
 	CFStringRef val = mk(NULL, "minutiae", kCFStringEncodingUTF8);
 
 	for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
-		setv(mk(NULL, keys[i], kCFStringEncodingUTF8), on ? val : NULL, app, user, *anyhost);
+		setv(mk(NULL, keys[i], kCFStringEncodingUTF8), on && i == 0 ? val : NULL, app, user, *anyhost);
 	}
 	int ok = sync(app, user, *anyhost);
 	pid_t pids[2048];
@@ -194,6 +196,7 @@ main(int argc, char **argv)
 	OSStatus (*p_start)(AudioQueueRef, const AudioTimeStamp *) = dlsym(atb ? atb : RTLD_DEFAULT, "AudioQueueStart");
 	OSStatus (*p_stop)(AudioQueueRef, Boolean) = dlsym(atb ? atb : RTLD_DEFAULT, "AudioQueueStop");
 	OSStatus (*p_dispose)(AudioQueueRef, Boolean) = dlsym(atb ? atb : RTLD_DEFAULT, "AudioQueueDispose");
+	OSStatus (*p_getprop)(AudioQueueRef, AudioQueuePropertyID, void *, UInt32 *) = dlsym(atb ? atb : RTLD_DEFAULT, "AudioQueueGetProperty");
 	p_enqueue = dlsym(atb ? atb : RTLD_DEFAULT, "AudioQueueEnqueueBuffer");
 	id *cat = dlsym(avf ? avf : RTLD_DEFAULT, "AVAudioSessionCategoryPlayback");
 
@@ -241,7 +244,16 @@ main(int argc, char **argv)
 				}
 			}
 			ss = p_start(q, NULL);
-			sleep((unsigned)dur);
+			sleep(1);
+			/* does the queue really run, and which HAL device does it play to (expected VirtualAudioDevice_Default) */
+			UInt32 running = 99, rsz = sizeof(running);
+			CFStringRef dev = NULL;
+			UInt32 dsz = sizeof(dev);
+			OSStatus pr = p_getprop ? p_getprop(q, kAudioQueueProperty_IsRunning, &running, &rsz) : -2;
+			OSStatus pd = p_getprop ? p_getprop(q, kAudioQueueProperty_CurrentDevice, &dev, &dsz) : -2;
+
+			out("cycle %d: queue running %u (st %d), device %s (st %d)", cycle, running, (int)pr, dev ? cstr((id)dev) : "(null)", (int)pd);
+			sleep((unsigned)(dur > 1 ? dur - 1 : 1));
 			route(session, rbuf, sizeof(rbuf));
 			sa = p_stop(q, 1);
 			p_dispose(q, 1);

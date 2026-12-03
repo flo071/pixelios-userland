@@ -315,7 +315,9 @@ attach(int32_t pid, const char *name)
 		    strstr(m, "LoadPlugIns") != NULL || strstr(m, "PredictedRout") != NULL || strstr(m, "RoutingManager") != NULL ||
 		    strstr(m, "Port_Bluetooth") != NULL || strstr(m, "Device_Bluetooth") != NULL || strstr(m, "pixtone") != NULL ||
 		    strstr(m, "cmsSetIsActive") != NULL ||
-		    (strcmp(lab, "bluetoothd") == 0 && (strcasestr(m, "a2dp") != NULL || strcasestr(m, "avdtp") != NULL)));
+		    strstr(m, "activate") != NULL || strstr(m, "Activate") != NULL ||
+		    (strcmp(lab, "bluetoothd") == 0 && (strcasestr(m, "a2dp") != NULL || strcasestr(m, "avdtp") != NULL ||
+		    strcasestr(m, "start") != NULL || strcasestr(m, "suspend") != NULL)));
 		out("OSLOG %s[%d] %.400s", lab, pid, m ? m : "(no text)");
 		s_prio = 0;
 		free(m);
