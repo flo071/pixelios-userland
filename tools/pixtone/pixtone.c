@@ -8,9 +8,15 @@
  * Each cycle prints one line through kern.sweetulog (kernel patch 0452): the AudioQueue status codes, the session calls' results
  * and the current route's first output port type and UID. Frameworks are opened with dlopen/dlsym (linking the macOS SDK
  * framework stubs put Versions/A install names into the binary, which dyld cannot find on iOS; run pa4).
- * Usage: pixtone [DELAY [PERIOD [DUR]]]   (defaults 90 30 5)
+ *
+ * Ringer: VirtualAudio reads the ringer switch from the notify state "com.apple.springboard.ringerstate" (strings in
+ * VirtualAudio.plugin, SystemSettingsManager_Aspen::UpdateRingerSwitchState); the phone has no switch and run pa7 showed
+ * "Culling route connection because ringer switch is off ... 'pspk'". With RING=1 (default) pixtone sets the state to 1 (ringer on)
+ * and posts the notification at start and before every cycle, logging the state it found.
+ * Usage: pixtone [DELAY [PERIOD [DUR [RING]]]]   (defaults 90 30 5 1)
  */
 #include <dlfcn.h>
+#include <notify.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -76,6 +82,30 @@ route(id session, char *buf, size_t len)
 	snprintf(buf, len, "%s/%s (+%lu)", cstr(MSG0(id, o, "portType")), cstr(MSG0(id, o, "UID")), n - 1);
 }
 
+#define RINGER "com.apple.springboard.ringerstate"
+
+/* returns the state found; sets 1 and posts when set != 0 and the state is not 1 */
+static uint64_t
+ringer(int set)
+{
+	static int tok = -1;
+	uint64_t st = 99;
+
+	if (tok < 0 && notify_register_check(RINGER, &tok) != NOTIFY_STATUS_OK) {
+		tok = -1;
+		return 98;
+	}
+	(void)notify_get_state(tok, &st);
+	if (set && st != 1) {
+		uint32_t a = notify_set_state(tok, 1), b = notify_post(RINGER);
+		uint64_t now = 99;
+
+		(void)notify_get_state(tok, &now);
+		out("ringer state %llu -> set 1 (set %u post %u), now %llu", (unsigned long long)st, a, b, (unsigned long long)now);
+	}
+	return st;
+}
+
 #define RATE 44100.0
 static double s_phase;
 
@@ -106,6 +136,7 @@ int
 main(int argc, char **argv)
 {
 	int delay = argc > 1 ? atoi(argv[1]) : 90, period = argc > 2 ? atoi(argv[2]) : 30, dur = argc > 3 ? atoi(argv[3]) : 5;
+	int ring = argc > 4 ? atoi(argv[4]) : 1;
 	void *objc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_NOW);
 	void *avf = dlopen("/System/Library/Frameworks/AVFAudio.framework/AVFAudio", RTLD_NOW);
 	void *atb = dlopen("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", RTLD_NOW);
@@ -129,6 +160,7 @@ main(int argc, char **argv)
 		out("GAP: missing symbol (%s)", dlerror());
 		return 1;
 	}
+	out("ringer state at start %llu", (unsigned long long)ringer(ring));
 	sleep((unsigned)delay);
 	id session = MSG0(id, p_getClass("AVAudioSession"), "sharedInstance");
 	id err = NULL;
@@ -142,10 +174,12 @@ main(int argc, char **argv)
 	for (int cycle = 1;; cycle++) {
 		char rbuf[200];
 
+		uint64_t rs = ringer(ring);
+
 		err = NULL;
 		ok = MSG2(signed char, session, "setActive:error:", (signed char)1, &err);
 		route(session, rbuf, sizeof(rbuf));
-		out("cycle %d: setActive YES -> %d (err %ld), route %s", cycle, ok, errcode(err), rbuf);
+		out("cycle %d: ringer %llu, setActive YES -> %d (err %ld), route %s", cycle, (unsigned long long)rs, ok, errcode(err), rbuf);
 
 		AudioQueueRef q = NULL;
 		OSStatus st = p_new(&f, fill, NULL, NULL, NULL, 0, &q);
