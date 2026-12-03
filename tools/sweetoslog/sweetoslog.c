@@ -154,7 +154,11 @@ out(const char *fmt, ...)
 
 /* Device census (run pa3: the PixOSAudio bundle is on the phone and mediaserverd loads 10 plug-ins, but no line of ours shows):
  * every 30 s, the HAL's device list through the CoreAudio client API (AudioObject* in CoreAudio.framework, looked up with dlsym),
- * one row per device: id, name, UID, transport type, output stream count. */
+ * one row per device: id, name, UID, transport type, output stream count.
+ * Opt-in with -c since run pa5: a client sees only the virtual devices (VirtualAudioDevice_Default + its aggregate, no physical
+ * device), and each census made bluetoothd log "Received connection to BTAudio.xpc from unknown client pid 38, ignoring"
+ * (~335000 bluetoothd lines in that run, kernel rows dropped from the USB log). */
+static int s_census;
 typedef uint32_t AOID;
 typedef struct { uint32_t sel, scope, elem; } AOAddr;
 typedef int32_t (*ao_size_f)(AOID, const AOAddr *, uint32_t, const void *, uint32_t *);
@@ -324,12 +328,14 @@ main(int argc, char **argv)
 	for (; a < argc && argv[a][0] == '-'; a++) {
 		if (strcmp(argv[a], "-d") == 0) {
 			s_flags |= OS_ACTIVITY_STREAM_DEBUG;
+		} else if (strcmp(argv[a], "-c") == 0) {
+			s_census = 1;
 		} else if (strcmp(argv[a], "-n") == 0 && a + 1 < argc) {
 			s_max = strtol(argv[++a], NULL, 10);
 		}
 	}
 	if (a >= argc) {
-		out("usage: sweetoslog [-d] [-n MAX] NAME...");
+		out("usage: sweetoslog [-d] [-c] [-n MAX] NAME...");
 		return 2;
 	}
 	void *h = dlopen("/System/Library/PrivateFrameworks/LoggingSupport.framework/LoggingSupport", RTLD_NOW);
@@ -395,7 +401,7 @@ main(int argc, char **argv)
 		out("%s", row);
 		static int tick;
 
-		if (tick++ % 3 == 1) {
+		if (s_census && tick++ % 3 == 1) {
 			census();
 		}
 	});
