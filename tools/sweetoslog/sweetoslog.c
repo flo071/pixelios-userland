@@ -286,7 +286,10 @@ attach(int32_t pid, const char *name)
 		/* mediaserverd's process-state chatter and a repeating HAL error hid the routing lines (run ulog1: 7146 lines dropped) */
 		if (m != NULL && strcmp(lab, "mediaserverd") == 0 && (strstr(m, "state update") != NULL || strstr(m, "Update skipped") != NULL ||
 		    strstr(m, "Update delivered") != NULL || strstr(m, "Hit the server") != NULL || strstr(m, "HALS_AHPPlugIn.cpp:117") != NULL ||
-		    strstr(m, "RBSProcess") != NULL || strstr(m, "Received state update") != NULL)) {
+		    strstr(m, "RBSProcess") != NULL || strstr(m, "Received state update") != NULL ||
+		    /* run pa6 (-d): BT device property getters (388 lines) and AudioQueue property dumps were most of the debug burst */
+		    strstr(m, "Device_Bluetooth_Aspen.cpp:558") != NULL || strstr(m, "AQIONode.cpp:873") != NULL ||
+		    strstr(m, "AlternateVAD.cpp:1") != NULL || strstr(m, "AudioIssueDetectorManager") != NULL)) {
 			free(m);
 			return true;
 		}
@@ -300,7 +303,9 @@ attach(int32_t pid, const char *name)
 
 		/* the plug-in's own lines and the routing decisions are never dropped (run pa2: 8608 lines dropped in the start burst) */
 		s_prio = m != NULL && (strstr(m, "PixOSAudio") != NULL || strstr(m, "VirtualAudio_PlugIn") != NULL || strstr(m, "AQMEIO_HAL") != NULL ||
-		    strstr(m, "LoadPlugIns") != NULL || strstr(m, "PredictedRout") != NULL);
+		    strstr(m, "LoadPlugIns") != NULL || strstr(m, "PredictedRout") != NULL || strstr(m, "RoutingManager") != NULL ||
+		    strstr(m, "Port_Bluetooth") != NULL || strstr(m, "Device_Bluetooth") != NULL || strstr(m, "pixtone") != NULL ||
+		    strstr(m, "cmsSetIsActive") != NULL);
 		out("OSLOG %s[%d] %.400s", lab, pid, m ? m : "(no text)");
 		s_prio = 0;
 		free(m);

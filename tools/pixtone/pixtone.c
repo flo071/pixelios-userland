@@ -1,0 +1,174 @@
+/*
+ * pixtone: a test tone for the PixOS cheetah audio bring-up. Sets the AVAudioSession category to Playback (MediaPlayback, 'csav':
+ * the category whose route list puts the Bluetooth A2DP port ahead of the built-in speaker) and plays a 440 Hz sine through an
+ * AudioQueue for DUR seconds every PERIOD seconds, after an initial DELAY. Why: the ringtone preview in Settings ('crnp') is culled
+ * while iOS believes the ringer switch is off (run pa6: "Culling route connection because ringer switch is off"), and the phone
+ * has no media to play without Wi-Fi, so the A2DP path (AVDTP START) was never exercised with a media session.
+ *
+ * Each cycle prints one line through kern.sweetulog (kernel patch 0452): the AudioQueue status codes, the session calls' results
+ * and the current route's first output port type and UID. Frameworks are opened with dlopen/dlsym (linking the macOS SDK
+ * framework stubs put Versions/A install names into the binary, which dyld cannot find on iOS; run pa4).
+ * Usage: pixtone [DELAY [PERIOD [DUR]]]   (defaults 90 30 5)
+ */
+#include <dlfcn.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
+#include <AudioToolbox/AudioQueue.h>
+
+typedef void *id;
+typedef void *SEL;
+
+static void
+out(const char *fmt, ...)
+{
+	char line[400];
+	va_list ap;
+
+	int n = snprintf(line, sizeof(line), "pixtone: ");
+	va_start(ap, fmt);
+	vsnprintf(line + n, sizeof(line) - (size_t)n, fmt, ap);
+	va_end(ap);
+	if (sysctlbyname("kern.sweetulog", NULL, NULL, line, strlen(line) + 1) != 0) {
+		fprintf(stderr, "%s\n", line);
+	}
+}
+
+static id (*p_getClass)(const char *);
+static SEL (*p_sel)(const char *);
+static void *p_msg;     /* objc_msgSend, cast per call */
+
+#define MSG0(r, o, s)           (((r (*)(id, SEL))p_msg)((o), p_sel(s)))
+#define MSG1(r, o, s, a)        (((r (*)(id, SEL, __typeof__(a)))p_msg)((o), p_sel(s), (a)))
+#define MSG2(r, o, s, a, b)     (((r (*)(id, SEL, __typeof__(a), __typeof__(b)))p_msg)((o), p_sel(s), (a), (b)))
+
+static const char *
+cstr(id nsstring)
+{
+	const char *s = nsstring != NULL ? MSG0(const char *, nsstring, "UTF8String") : NULL;
+	return s != NULL ? s : "(nil)";
+}
+
+static long
+errcode(id err)
+{
+	return err != NULL ? MSG0(long, err, "code") : 0;
+}
+
+/* first output of [AVAudioSession currentRoute] as "portType/UID", or "(none)" */
+static void
+route(id session, char *buf, size_t len)
+{
+	id r = MSG0(id, session, "currentRoute");
+	id outs = r != NULL ? MSG0(id, r, "outputs") : NULL;
+	unsigned long n = outs != NULL ? MSG0(unsigned long, outs, "count") : 0;
+
+	if (n == 0) {
+		snprintf(buf, len, "(none)");
+		return;
+	}
+	id o = MSG1(id, outs, "objectAtIndex:", 0UL);
+	snprintf(buf, len, "%s/%s (+%lu)", cstr(MSG0(id, o, "portType")), cstr(MSG0(id, o, "UID")), n - 1);
+}
+
+#define RATE 44100.0
+static double s_phase;
+
+static void
+fill(void *user, AudioQueueRef q, AudioQueueBufferRef b)
+{
+	(void)user;
+	float *f = b->mAudioData;
+	UInt32 frames = b->mAudioDataBytesCapacity / 8;
+
+	for (UInt32 i = 0; i < frames; i++) {
+		float v = (float)(0.2 * sin(s_phase));
+		f[2 * i] = v;
+		f[2 * i + 1] = v;
+		s_phase += 2.0 * M_PI * 440.0 / RATE;
+		if (s_phase > 2.0 * M_PI) {
+			s_phase -= 2.0 * M_PI;
+		}
+	}
+	b->mAudioDataByteSize = frames * 8;
+	extern OSStatus (*p_enqueue)(AudioQueueRef, AudioQueueBufferRef, UInt32, const AudioStreamPacketDescription *);
+	p_enqueue(q, b, 0, NULL);
+}
+
+OSStatus (*p_enqueue)(AudioQueueRef, AudioQueueBufferRef, UInt32, const AudioStreamPacketDescription *);
+
+int
+main(int argc, char **argv)
+{
+	int delay = argc > 1 ? atoi(argv[1]) : 90, period = argc > 2 ? atoi(argv[2]) : 30, dur = argc > 3 ? atoi(argv[3]) : 5;
+	void *objc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_NOW);
+	void *avf = dlopen("/System/Library/Frameworks/AVFAudio.framework/AVFAudio", RTLD_NOW);
+	void *atb = dlopen("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", RTLD_NOW);
+
+	p_getClass = dlsym(objc ? objc : RTLD_DEFAULT, "objc_getClass");
+	p_sel = dlsym(objc ? objc : RTLD_DEFAULT, "sel_registerName");
+	p_msg = dlsym(objc ? objc : RTLD_DEFAULT, "objc_msgSend");
+	OSStatus (*p_new)(const AudioStreamBasicDescription *, AudioQueueOutputCallback, void *, CFRunLoopRef, CFStringRef, UInt32,
+	    AudioQueueRef *) = dlsym(atb ? atb : RTLD_DEFAULT, "AudioQueueNewOutput");
+	OSStatus (*p_alloc)(AudioQueueRef, UInt32, AudioQueueBufferRef *) = dlsym(atb ? atb : RTLD_DEFAULT, "AudioQueueAllocateBuffer");
+	OSStatus (*p_start)(AudioQueueRef, const AudioTimeStamp *) = dlsym(atb ? atb : RTLD_DEFAULT, "AudioQueueStart");
+	OSStatus (*p_stop)(AudioQueueRef, Boolean) = dlsym(atb ? atb : RTLD_DEFAULT, "AudioQueueStop");
+	OSStatus (*p_dispose)(AudioQueueRef, Boolean) = dlsym(atb ? atb : RTLD_DEFAULT, "AudioQueueDispose");
+	p_enqueue = dlsym(atb ? atb : RTLD_DEFAULT, "AudioQueueEnqueueBuffer");
+	id *cat = dlsym(avf ? avf : RTLD_DEFAULT, "AVAudioSessionCategoryPlayback");
+
+	out("up: delay %d period %d dur %d; objc %p avf %p atb %p; msgSend %p new %p cat %p", delay, period, dur, objc, avf, atb, p_msg,
+	    (void *)p_new, (void *)cat);
+	if (p_getClass == NULL || p_sel == NULL || p_msg == NULL || p_new == NULL || p_alloc == NULL || p_start == NULL || p_stop == NULL ||
+	    p_dispose == NULL || p_enqueue == NULL || cat == NULL) {
+		out("GAP: missing symbol (%s)", dlerror());
+		return 1;
+	}
+	sleep((unsigned)delay);
+	id session = MSG0(id, p_getClass("AVAudioSession"), "sharedInstance");
+	id err = NULL;
+	int ok = MSG2(signed char, session, "setCategory:error:", *cat, &err);
+
+	out("session %p setCategory Playback -> %d (err %ld)", session, ok, errcode(err));
+
+	AudioStreamBasicDescription f = { .mSampleRate = RATE, .mFormatID = kAudioFormatLinearPCM,
+		.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked, .mBytesPerPacket = 8, .mFramesPerPacket = 1,
+		.mBytesPerFrame = 8, .mChannelsPerFrame = 2, .mBitsPerChannel = 32 };
+	for (int cycle = 1;; cycle++) {
+		char rbuf[200];
+
+		err = NULL;
+		ok = MSG2(signed char, session, "setActive:error:", (signed char)1, &err);
+		route(session, rbuf, sizeof(rbuf));
+		out("cycle %d: setActive YES -> %d (err %ld), route %s", cycle, ok, errcode(err), rbuf);
+
+		AudioQueueRef q = NULL;
+		OSStatus st = p_new(&f, fill, NULL, NULL, NULL, 0, &q);
+		OSStatus sa = -1, ss = -1;
+
+		if (st == 0) {
+			for (int i = 0; i < 3; i++) {
+				AudioQueueBufferRef b = NULL;
+
+				if (p_alloc(q, 8 * 2048, &b) == 0) {
+					fill(NULL, q, b);
+				}
+			}
+			ss = p_start(q, NULL);
+			sleep((unsigned)dur);
+			route(session, rbuf, sizeof(rbuf));
+			sa = p_stop(q, 1);
+			p_dispose(q, 1);
+		}
+		out("cycle %d: AudioQueueNewOutput %d Start %d Stop %d, route while playing %s", cycle, (int)st, (int)ss, (int)sa, rbuf);
+		err = NULL;
+		ok = MSG2(signed char, session, "setActive:error:", (signed char)0, &err);
+		out("cycle %d: setActive NO -> %d (err %ld)", cycle, ok, errcode(err));
+		sleep((unsigned)(period > dur ? period - dur : 1));
+	}
+}
