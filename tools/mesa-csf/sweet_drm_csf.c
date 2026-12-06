@@ -103,6 +103,7 @@ struct sweet_csf_info {	/* bsd/dev/sweet_mali_csf.h (patch 0425) */
 	uint32_t coherency_features, gpu_features;
 	uint32_t iface_version, group_num, cs_per_group, cs_regs, cs_scoreboards, cs_features;
 	uint64_t timestamp_freq;
+	uint32_t panel_surface_id;	/* patch 0460: the framebuffer's panel surface (fSurface), 0 if none */
 };
 
 #define MAX_BO		4096
@@ -135,6 +136,7 @@ static struct { int used; uint32_t bo; uint64_t va, size; } heap[MAX_HEAP + 1];
 
 static int fail(int e) { errno = e; return -1; }
 
+__attribute__((visibility("default"))) uint32_t sweet_drm_csf_panel_id(void) { return info.panel_surface_id; }	/* patch 0460: framebuffer panel surface */
 int sweet_drm_csf_log(const char *line, size_t n);	/* for the test: its result lines through the same path as the trace */
 static int dbg_klog(const char *b, size_t n);
 int sweet_drm_csf_log(const char *line, size_t n) { return dbg_klog(line, n); }
@@ -203,6 +205,20 @@ static int open_client(void)
 
 		if (pIOConnectCallMethod(conn, 0, NULL, 0, NULL, 0, NULL, NULL, &info, &sz))
 			return fail(ENODEV);
+		/* M4b-2 probe: the panel surface the framebuffer scans out, and its geometry through the import path. */
+		if (info.panel_surface_id) {
+			uint64_t in = info.panel_surface_id, out[6] = { 0 };
+
+			dbg("sweet_drm_csf: panel surface id %u\n", info.panel_surface_id);
+			if (call(11, &in, 1, out, 6) == 0)
+				dbg("sweet_drm_csf: panel surface %u: bo %llu len %#llx bpr %llu %llux%llu fmt %#llx\n", info.panel_surface_id,
+				    (unsigned long long)out[0], (unsigned long long)out[1], (unsigned long long)out[2], (unsigned long long)out[3],
+				    (unsigned long long)out[4], (unsigned long long)out[5]);
+			else
+				dbg("sweet_drm_csf: panel surface %u import refused\n", info.panel_surface_id);
+		} else {
+			dbg("sweet_drm_csf: no panel surface id in the CSF query\n");
+		}
 	}
 	return 0;
 }
