@@ -125,7 +125,61 @@ static struct { uint64_t size, mapsz; void *cpu; uint32_t surf, fgrp, fcs; uint6
  * not see the mmap arena and vice versa), so the shim picks the address itself: a monotonic range above the app's
  * mappings (load ~0x100000000, shared cache ~0x1xx000000), probed with mmap before it is handed to IOKit. */
 #define BO_VA_BASE	0x600000000ull
-static uint64_t bo_va_next = BO_VA_BASE;   /* wmark: GPU writes submitted (dma-buf IMPORT with WRITE) */
+static uint64_t bo_va_next = BO_VA_BASE;
+/* Freed mapping ranges, reused newest-first (PanVK frees and re-allocates the per-command-buffer chunk BOs every
+ * frame, ~328 KB/frame in the 1440x3120 panel path; a monotonic arena grew past 160 MB and died with EXC_GUARD). */
+#define BO_FREE_MAX	512
+static struct { uint64_t addr, size; } bo_free[BO_FREE_MAX];
+static unsigned bo_free_n;
+
+/* lk held: a range that is free in the mmap arena (IOKit no longer maps it) and big enough, or 0 */
+static uint64_t bo_free_take(uint64_t need)
+{
+	for (unsigned i = bo_free_n; i > 0; i--) {
+		unsigned k = i - 1;
+		uint64_t addr = bo_free[k].addr, size = bo_free[k].size;
+		void *probe;
+
+		if (size < need) {
+			continue;
+		}
+		probe = mmap((void *)(uintptr_t)addr, (size_t)need, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
+		if (probe == MAP_FAILED) {
+			continue;
+		}
+		if ((uint64_t)(uintptr_t)probe != addr) {	/* something else took it: drop the entry */
+			munmap(probe, (size_t)need);
+			bo_free[k] = bo_free[bo_free_n - 1];
+			bo_free_n--;
+			continue;
+		}
+		munmap(probe, (size_t)need);
+		if (size - need >= 0x10000) {			/* keep the remainder */
+			bo_free[k].addr = addr + need;
+			bo_free[k].size = size - need;
+		} else {
+			bo_free[k] = bo_free[bo_free_n - 1];
+			bo_free_n--;
+		}
+		return addr;
+	}
+	return 0;
+}
+
+/* lk held */
+static void bo_free_put(uint64_t addr, uint64_t size)
+{
+	if (addr == 0 || size == 0) {
+		return;
+	}
+	if (bo_free_n == BO_FREE_MAX) {
+		bo_free[0] = bo_free[bo_free_n - 1];	/* drop the oldest */
+		bo_free_n--;
+	}
+	bo_free[bo_free_n].addr = addr;
+	bo_free[bo_free_n].size = size;
+	bo_free_n++;
+}   /* wmark: GPU writes submitted (dma-buf IMPORT with WRITE) */
 /* surf: IOSurface id of an import (selector 11), else 0. fgrp/fseq: the BO's implicit fence (the dma-buf reservation of Linux), set by
  * DMA_BUF_IOCTL_IMPORT_SYNC_FILE on a prime fd of it; fgrp 0 = none */
 #define MAX_SFD	32
@@ -878,9 +932,11 @@ int drmCloseBufferHandle(int fd, uint32_t h)
 			    (unsigned long long)bo[h].size, (unsigned long long)bo[h].mapsz);
 	}
 	if (bo[h].cpu) {
-		pIOConnectUnmapMemory64(conn, h, mach_task_self_, (uint64_t)(uintptr_t)bo[h].cpu,
-		    bo[h].mapsz ? bo[h].mapsz : bo[h].size);
+		uint64_t addr = (uint64_t)(uintptr_t)bo[h].cpu, size = bo[h].mapsz ? bo[h].mapsz : bo[h].size;
+
+		pIOConnectUnmapMemory64(conn, h, mach_task_self_, addr, size);
 		bo[h].cpu = NULL;
+		bo_free_put(addr, size);
 	}
 	int r = kr_errno(call(2, &in, 1, NULL, 0));
 	bo[h].size = 0;
@@ -910,7 +966,21 @@ static void *bo_map_locked(uint32_t h)	/* caller holds lk */
 		 */
 		if (bo[h].size >= 0x1000) {
 			uint64_t need = (bo[h].size + 0xFFFFull) & ~0xFFFFull;
+			uint64_t reused = bo_free_take(need);
 
+			if (reused != 0) {
+				addr = reused;
+				sz = 0;
+				kr = pIOConnectMapMemory64(conn, h, mach_task_self_, &addr, &sz, MAP_OPTS_FIXED);
+				if (kr != 0 || addr != reused) {
+					if (kr == 0) {
+						pIOConnectUnmapMemory64(conn, h, mach_task_self_, addr, sz);
+					}
+					dbg("sweet_drm_csf: bo %u reuse of %#llx refused (kr %#x, got %#llx)\n", h,
+					    (unsigned long long)reused, (unsigned)kr, (unsigned long long)addr);
+					kr = 1;
+				}
+			}
 			for (unsigned tries = 0; tries < 16 && kr != 0; tries++) {
 				uint64_t want = bo_va_next;
 				void *probe = mmap((void *)(uintptr_t)want, (size_t)need, PROT_NONE,
@@ -1002,9 +1072,11 @@ int darwin_drm_bo_unmap(void *addr, size_t size)
 	pthread_mutex_lock(&lk);
 	for (uint32_t h = 1; h <= MAX_BO; h++)
 		if (bo[h].cpu == addr) {
-			pIOConnectUnmapMemory64(conn, h, mach_task_self_, (uint64_t)(uintptr_t)addr,
-			    bo[h].mapsz ? bo[h].mapsz : size);
+			uint64_t sz = bo[h].mapsz ? bo[h].mapsz : size;
+
+			pIOConnectUnmapMemory64(conn, h, mach_task_self_, (uint64_t)(uintptr_t)addr, sz);
 			bo[h].cpu = NULL;
+			bo_free_put((uint64_t)(uintptr_t)addr, sz);
 			break;
 		}
 	pthread_mutex_unlock(&lk);
