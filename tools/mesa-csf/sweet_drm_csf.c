@@ -136,7 +136,8 @@ static struct { int used; uint32_t bo; uint64_t va, size; } heap[MAX_HEAP + 1];
 
 static int fail(int e) { errno = e; return -1; }
 
-__attribute__((visibility("default"))) uint32_t sweet_drm_csf_panel_id(void) { return info.panel_surface_id; }	/* patch 0460: framebuffer panel surface */
+__attribute__((visibility("default"))) uint64_t sweet_drm_csf_arena_used(void) { return bo_va_next - BO_VA_BASE; }
+uint32_t sweet_drm_csf_panel_id(void) { return info.panel_surface_id; }	/* patch 0460: framebuffer panel surface */
 int sweet_drm_csf_log(const char *line, size_t n);	/* for the test: its result lines through the same path as the trace */
 static int dbg_klog(const char *b, size_t n);
 int sweet_drm_csf_log(const char *line, size_t n) { return dbg_klog(line, n); }
