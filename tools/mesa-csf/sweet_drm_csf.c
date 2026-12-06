@@ -119,7 +119,12 @@ static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
 static io_connect_t conn;
 static int dev_fd = -1;
 static struct sweet_csf_info info;
-static struct { uint64_t size, mapsz; void *cpu, *resv; uint32_t surf, fgrp, fcs; uint64_t fseq, wmark; } bo[MAX_BO + 1];   /* wmark: GPU writes submitted (dma-buf IMPORT with WRITE) */
+static struct { uint64_t size, mapsz; void *cpu; uint32_t surf, fgrp, fcs; uint64_t fseq, wmark; } bo[MAX_BO + 1];
+/* Our own CPU-mapping arena. IOKit's kIOMapAnywhere allocator hands two live BOs the same user address (it does
+ * not see the mmap arena and vice versa), so the shim picks the address itself: a monotonic range above the app's
+ * mappings (load ~0x100000000, shared cache ~0x1xx000000), probed with mmap before it is handed to IOKit. */
+#define BO_VA_BASE	0x600000000ull
+static uint64_t bo_va_next = BO_VA_BASE;   /* wmark: GPU writes submitted (dma-buf IMPORT with WRITE) */
 /* surf: IOSurface id of an import (selector 11), else 0. fgrp/fseq: the BO's implicit fence (the dma-buf reservation of Linux), set by
  * DMA_BUF_IOCTL_IMPORT_SYNC_FILE on a prime fd of it; fgrp 0 = none */
 #define MAX_SFD	32
@@ -848,14 +853,17 @@ int drmCloseBufferHandle(int fd, uint32_t h)
 	if (h == 0 || h > MAX_BO)
 		return fail(EINVAL);
 	pthread_mutex_lock(&lk);
+	{
+		static unsigned nclose;
+
+		if (nclose++ < 60)
+			dbg("sweet_drm_csf: bo %u close (cpu %p size %#llx mapsz %#llx)\n", h, bo[h].cpu,
+			    (unsigned long long)bo[h].size, (unsigned long long)bo[h].mapsz);
+	}
 	if (bo[h].cpu) {
 		pIOConnectUnmapMemory64(conn, h, mach_task_self_, (uint64_t)(uintptr_t)bo[h].cpu,
 		    bo[h].mapsz ? bo[h].mapsz : bo[h].size);
 		bo[h].cpu = NULL;
-		if (bo[h].resv) {
-			munmap(bo[h].resv, (size_t)bo[h].size);
-			bo[h].resv = NULL;
-		}
 	}
 	int r = kr_errno(call(2, &in, 1, NULL, 0));
 	bo[h].size = 0;
@@ -874,29 +882,43 @@ static void *bo_map_locked(uint32_t h)	/* caller holds lk */
 
 	if (!bo[h].cpu) {
 		kern_return_t kr = 1;	/* nonzero = not mapped yet */
-		void *resv = NULL;
+		void *hint = NULL;
 
 		trc("sweet_drm_csf: map bo %u enter\n", h);
 		/*
-		 * Reserve our own user range and ask IOKit to map the BO there: with kIOMapAnywhere IOKit handed a
-		 * second live BO the same address as the first (M4d/M4e: bo 21 at bo 20's 0x1056cc000), so the tail of
-		 * the larger mapping became a gap that the exit-time vm_deallocate reported as EXC_GUARD.
+		 * IOKit's kIOMapAnywhere handed a second live BO the address of the first (M4o/M4p: the 0x40000
+		 * readback at the 0x44000 image's base 0x107770000, both live) - the user VA allocator does not see
+		 * the IOKit submap. Pick the address ourselves: take a free range from mmap, give it back, and map
+		 * the BO exactly there (no kIOMapAnywhere => IOKit maps at *inaddr).
 		 */
 		if (bo[h].size >= 0x1000) {
-			resv = mmap(NULL, (size_t)bo[h].size, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
-			if (resv != MAP_FAILED) {
-				addr = (uint64_t)(uintptr_t)resv;
+			uint64_t need = (bo[h].size + 0xFFFFull) & ~0xFFFFull;
+
+			for (unsigned tries = 0; tries < 16 && kr != 0; tries++) {
+				uint64_t want = bo_va_next;
+				void *probe = mmap((void *)(uintptr_t)want, (size_t)need, PROT_NONE,
+				    MAP_ANON | MAP_PRIVATE, -1, 0);
+
+				bo_va_next = want + need + 0x10000ull;
+				if (probe == MAP_FAILED) {
+					continue;
+				}
+				if ((uint64_t)(uintptr_t)probe != want) {	/* the range is taken: move on */
+					munmap(probe, (size_t)need);
+					continue;
+				}
+				munmap(probe, (size_t)need);		/* free it, map the BO exactly there */
+				addr = want;
+				sz = 0;
 				kr = pIOConnectMapMemory64(conn, h, mach_task_self_, &addr, &sz, MAP_OPTS_FIXED);
-				if (kr == 0 && addr != (uint64_t)(uintptr_t)resv) {
-					pIOConnectUnmapMemory64(conn, h, mach_task_self_, addr, sz);
+				if (kr != 0 || addr != want) {
+					if (kr == 0) {
+						pIOConnectUnmapMemory64(conn, h, mach_task_self_, addr, sz);
+					}
+					dbg("sweet_drm_csf: bo %u at %#llx refused (kr %#x, got %#llx size %#llx)\n", h,
+					    (unsigned long long)want, (unsigned)kr, (unsigned long long)addr, (unsigned long long)sz);
 					kr = 1;
 				}
-				if (kr != 0) {
-					munmap(resv, (size_t)bo[h].size);
-					resv = NULL;
-				}
-			} else {
-				resv = NULL;
 			}
 		}
 		if (kr != 0) {	/* fixed mapping refused: the old anywhere mapping */
@@ -905,10 +927,16 @@ static void *bo_map_locked(uint32_t h)	/* caller holds lk */
 			kr = pIOConnectMapMemory64(conn, h, mach_task_self_, &addr, &sz, MAP_OPTS);
 		}
 		trc("sweet_drm_csf: map bo %u -> %#x addr %#llx size %#llx\n", h, kr, (unsigned long long)addr, (unsigned long long)sz);
+		{
+			static unsigned nmaps;
+
+			if (nmaps++ < 60)
+				dbg("sweet_drm_csf: bo %u map -> kr %#x addr %#llx size %#llx (bo %#llx)\n", h, (unsigned)kr,
+				    (unsigned long long)addr, (unsigned long long)sz, (unsigned long long)bo[h].size);
+		}
 		if (kr)
 			return (errno = ENOMEM, MAP_FAILED);
 		bo[h].cpu = (void *)(uintptr_t)addr;
-		bo[h].resv = resv;
 		bo[h].mapsz = sz;	/* IOConnectUnmapMemory64 wants the mapped length, not the BO length (0x42000 -> 0x44000) */
 		for (uint32_t o = 1; o <= MAX_BO; o++) {
 			if (o != h && bo[o].cpu == bo[h].cpu) {
@@ -960,10 +988,6 @@ int darwin_drm_bo_unmap(void *addr, size_t size)
 			pIOConnectUnmapMemory64(conn, h, mach_task_self_, (uint64_t)(uintptr_t)addr,
 			    bo[h].mapsz ? bo[h].mapsz : size);
 			bo[h].cpu = NULL;
-			if (bo[h].resv) {
-				munmap(bo[h].resv, (size_t)bo[h].size);
-				bo[h].resv = NULL;
-			}
 			break;
 		}
 	pthread_mutex_unlock(&lk);
