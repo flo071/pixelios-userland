@@ -108,6 +108,7 @@ struct sweet_csf_info {	/* bsd/dev/sweet_mali_csf.h (patch 0425) */
 #define MAX_BO		4096
 #define MAX_SYNC	4096
 #define MAX_GRP		8
+#define MAX_QUEUE	3	/* PanVK subqueues: vertex/tiler, fragment, compute (kernel CORE_CS_MAX/CSF_MAX_QUEUES) */
 #define MAX_HEAP	8
 #define HEAP_VA		0x800000000000ull	/* above Mesa's user half (panthor_kmod_dev_query_user_va_range) */
 #define HEAP_STRIDE	0x100000000ull
@@ -117,13 +118,13 @@ static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
 static io_connect_t conn;
 static int dev_fd = -1;
 static struct sweet_csf_info info;
-static struct { uint64_t size; void *cpu; uint32_t surf, fgrp; uint64_t fseq, wmark; } bo[MAX_BO + 1];   /* wmark: GPU writes submitted (dma-buf IMPORT with WRITE) */
+static struct { uint64_t size; void *cpu; uint32_t surf, fgrp, fcs; uint64_t fseq, wmark; } bo[MAX_BO + 1];   /* wmark: GPU writes submitted (dma-buf IMPORT with WRITE) */
 /* surf: IOSurface id of an import (selector 11), else 0. fgrp/fseq: the BO's implicit fence (the dma-buf reservation of Linux), set by
  * DMA_BUF_IOCTL_IMPORT_SYNC_FILE on a prime fd of it; fgrp 0 = none */
 #define MAX_SFD	32
 static struct { int fd; uint32_t id; uint64_t size; } sfd[MAX_SFD];	/* registered stand-in fds; fd 0 = free (never a stand-in) */
-static struct { int used; uint32_t grp; uint64_t seq, pend_val, val; } so[MAX_SYNC + 1];	/* grp 0 = nothing pending */
-static struct { int used; uint64_t last_seq; } grp[MAX_GRP + 1];
+static struct { int used; uint32_t grp, cs; uint64_t seq, pend_val, val; } so[MAX_SYNC + 1];	/* grp 0 = nothing pending */
+static struct { int used; uint64_t last_seq[MAX_QUEUE]; } grp[MAX_GRP + 1];
 static struct { int used; uint32_t bo; uint64_t va, size; } heap[MAX_HEAP + 1];
 
 static int fail(int e) { errno = e; return -1; }
@@ -223,19 +224,28 @@ static uint64_t now_ns(void)
 }
 
 /* ---- syncobjs ---- */
-static void so_poll(uint32_t h, uint64_t timeout_us)
+/* 0 = signalled, 1 = still pending (poll again), -1 = the kernel refused the (group, queue, seqno) */
+static int so_poll(uint32_t h, uint64_t timeout_us)
 {
-	uint64_t in[3];
+	uint64_t in[4];
+	kern_return_t kr;
 
 	if (!so[h].grp)
-		return;
+		return 0;
 	in[0] = so[h].grp;
 	in[1] = so[h].seq;
 	in[2] = timeout_us;
-	if (call(8, in, 3, NULL, 0) == 0) {
+	in[3] = so[h].cs;
+	kr = call(8, in, 4, NULL, 0);
+	if (kr == 0) {
 		so[h].val = so[h].pend_val;
 		so[h].grp = 0;
+		return 0;
 	}
+	if ((uint32_t)kr == 0xe00002d6u) {	/* kIOReturnTimeout: the job has not landed yet */
+		return 1;
+	}
+	return -1;	/* EINVAL: no job with that seqno on that queue, polling cannot help */
 }
 
 /*
@@ -265,10 +275,14 @@ static int so_wait_point(uint32_t h, uint64_t point, uint64_t abs_ns)
 		if (!so[h].grp)
 			return fail(ETIME);	/* nothing pending that could reach the point */
 		us = abs_ns > t ? (abs_ns - t) / 1000 : 0;
-		trc("sweet_drm_csf: wait so %u point %llu val %llu pending grp %u seq %llu -> %llu, poll %llu us\n", h, (unsigned long long)point,
-		    (unsigned long long)so[h].val, so[h].grp, (unsigned long long)so[h].seq, (unsigned long long)so[h].pend_val,
+		trc("sweet_drm_csf: wait so %u point %llu val %llu pending grp %u cs %u seq %llu -> %llu, poll %llu us\n", h, (unsigned long long)point,
+		    (unsigned long long)so[h].val, so[h].grp, so[h].cs, (unsigned long long)so[h].seq, (unsigned long long)so[h].pend_val,
 		    (unsigned long long)(us > 1000000 ? 1000000 : us));
-		so_poll(h, us > 1000000 ? 1000000 : us);
+		if (so_poll(h, us > 1000000 ? 1000000 : us) < 0) {
+			dbg("sweet_drm_csf: wait so %u point %llu: kernel refused grp %u cs %u seq %llu\n", h, (unsigned long long)point,
+			    so[h].grp, so[h].cs, (unsigned long long)so[h].seq);
+			return fail(EINVAL);
+		}
 		if (so[h].val >= point)
 			return 0;
 		if (now_ns() >= abs_ns)
@@ -391,7 +405,10 @@ int drmSyncobjQuery2(int fd, uint32_t *handles, uint64_t *points, uint32_t n, ui
 			pthread_mutex_unlock(&lk);
 			return fail(EINVAL);
 		}
-		so_poll(handles[i], 0);
+		if (so_poll(handles[i], 0) < 0) {
+			pthread_mutex_unlock(&lk);
+			return fail(EINVAL);
+		}
 		points[i] = so[handles[i]].val;
 	}
 	pthread_mutex_unlock(&lk);
@@ -411,11 +428,12 @@ int drmSyncobjTransfer(int fd, uint32_t dst, uint64_t dst_point, uint32_t src, u
 	if (!dst || dst > MAX_SYNC || !src || src > MAX_SYNC)
 		return fail(EINVAL);
 	pthread_mutex_lock(&lk);
-	trc("sweet_drm_csf: transfer so %u p%llu -> so %u p%llu: src val %llu pending grp %u seq %llu -> %llu\n", src, (unsigned long long)src_point,
-	    dst, (unsigned long long)dst_point, (unsigned long long)so[src].val, so[src].grp, (unsigned long long)so[src].seq,
+	trc("sweet_drm_csf: transfer so %u p%llu -> so %u p%llu: src val %llu pending grp %u cs %u seq %llu -> %llu\n", src, (unsigned long long)src_point,
+	    dst, (unsigned long long)dst_point, (unsigned long long)so[src].val, so[src].grp, so[src].cs, (unsigned long long)so[src].seq,
 	    (unsigned long long)so[src].pend_val);
 	if (so[src].grp) {
 		so[dst].grp = so[src].grp;
+		so[dst].cs = so[src].cs;
 		so[dst].seq = so[src].seq;
 		so[dst].pend_val = dst_point ? dst_point : 1;
 	} else {
@@ -426,6 +444,7 @@ int drmSyncobjTransfer(int fd, uint32_t dst, uint64_t dst_point, uint32_t src, u
 		if (v > so[dst].val)
 			so[dst].val = v;
 		so[dst].grp = 0;
+		so[dst].cs = 0;
 	}
 	pthread_mutex_unlock(&lk);
 	return 0;
@@ -440,7 +459,7 @@ int drmSyncobjFDToHandle(int fd, int o, uint32_t *h) { (void)fd; (void)o; (void)
  * (pan_fence.c). Without it every fence was NULL and the compute test failed with "export failed" (run 2026-11-26).
  */
 #define MAX_SYNCFILE 64
-static struct { int fd; ino_t ino; uint32_t grp; uint64_t seq; int signaled; } sf[MAX_SYNCFILE];
+static struct { int fd; ino_t ino; uint32_t grp, cs; uint64_t seq; int signaled; } sf[MAX_SYNCFILE];
 static unsigned sf_next;
 
 /* a new stand-in fd: the read end of a pipe (its inode tells a reused fd number apart); *ino its inode. 0 or -1 + errno */
@@ -461,14 +480,15 @@ static int standin_fd(int *out, ino_t *ino)
 	return 0;
 }
 
-/* lk held: record a sync file for (grp, seq); grp 0 = signaled */
-static void sf_record(int fd, ino_t ino, uint32_t g, uint64_t seq)
+/* lk held: record a sync file for (grp, queue, seq); grp 0 = signaled */
+static void sf_record(int fd, ino_t ino, uint32_t g, uint32_t cs, uint64_t seq)
 {
 	unsigned i = sf_next++ % MAX_SYNCFILE;
 
 	sf[i].fd = fd;
 	sf[i].ino = ino;
 	sf[i].grp = g;
+	sf[i].cs = cs;
 	sf[i].seq = seq;
 	sf[i].signaled = !g;
 }
@@ -508,7 +528,7 @@ int drmSyncobjExportSyncFile(int fd, uint32_t h, int *s)
 		return fail(EINVAL);
 	}
 	/* nothing pending: the fence is complete (a never-submitted context counts as idle) */
-	sf_record(nfd, ino, so[h].grp, so[h].seq);
+	sf_record(nfd, ino, so[h].grp, so[h].cs, so[h].seq);
 	trc("sweet_drm_csf: export so %u -> syncfile fd %d grp %u seq %llu\n", h, nfd, so[h].grp, (unsigned long long)so[h].seq);
 	pthread_mutex_unlock(&lk);
 	*s = nfd;
@@ -535,6 +555,7 @@ int drmSyncobjImportSyncFile(int fd, uint32_t h, int s)
 		so[h].grp = 0;
 	} else {
 		so[h].grp = sf[i].grp;
+		so[h].cs = sf[i].cs;
 		so[h].seq = sf[i].seq;
 		so[h].pend_val = 1;
 	}
@@ -610,7 +631,7 @@ static int dmabuf_ioctl(int fd, unsigned long request, void *arg)
 		return fail(EBADF);
 	}
 	if (request == DMA_BUF_IOCTL_EXPORT_SYNC_FILE) {
-		sf_record(nfd, ino, bo[h].fgrp, bo[h].fseq);
+		sf_record(nfd, ino, bo[h].fgrp, bo[h].fcs, bo[h].fseq);
 		((struct dma_buf_export_sync_file *)arg)->fd = nfd;
 		trc("sweet_drm_csf: dma-buf export bo %u -> syncfile fd %d grp %u seq %llu\n", h, nfd, bo[h].fgrp, (unsigned long long)bo[h].fseq);
 		pthread_mutex_unlock(&lk);
@@ -625,13 +646,14 @@ static int dmabuf_ioctl(int fd, unsigned long request, void *arg)
 		bo[h].wmark++;	/* panel twins (eagl_mesa pt_refresh): a submitted GPU write to this surface */
 	if (!sf[i].signaled) {
 		/* one fence per BO: a pending fence of another group is waited for on the CPU before it is replaced (stays correct, rare) */
-		if (bo[h].fgrp && bo[h].fgrp != sf[i].grp) {
-			uint64_t in[3] = { bo[h].fgrp, bo[h].fseq, 10000000 };
+		if (bo[h].fgrp && (bo[h].fgrp != sf[i].grp || bo[h].fcs != sf[i].cs)) {
+			uint64_t in[4] = { bo[h].fgrp, bo[h].fseq, 10000000, bo[h].fcs };
 
-			(void)call(8, in, 3, NULL, 0);
+			(void)call(8, in, 4, NULL, 0);
 		}
-		if (bo[h].fgrp != sf[i].grp || sf[i].seq > bo[h].fseq) {
+		if (bo[h].fgrp != sf[i].grp || bo[h].fcs != sf[i].cs || sf[i].seq > bo[h].fseq) {
 			bo[h].fgrp = sf[i].grp;
+			bo[h].fcs = sf[i].cs;
 			bo[h].fseq = sf[i].seq;
 		}
 	}
@@ -739,15 +761,19 @@ int sweet_drm_csf_idle_report(char *buf, size_t n)
 	if (n)
 		buf[0] = 0;
 	pthread_mutex_lock(&lk);
-	for (uint32_t g = 1; g <= MAX_GRP && o + 40 < n; g++) {
-		uint64_t in[3] = { g, grp[g].last_seq, 0 };
-		kern_return_t kr;
-
-		if (!grp[g].used || !grp[g].last_seq)
+	for (uint32_t g = 1; g <= MAX_GRP && o + 64 < n; g++) {
+		if (!grp[g].used)
 			continue;
-		kr = call(8, in, 3, NULL, 0);
-		o += (size_t)snprintf(buf + o, n - o, "%sg%u seq %llu %s", o ? ", " : "", g, (unsigned long long)grp[g].last_seq,
-		    kr == 0 ? "done" : "PENDING");
+		for (uint32_t cs = 0; cs < MAX_QUEUE && o + 64 < n; cs++) {
+			uint64_t in[4] = { g, grp[g].last_seq[cs], 0, cs };
+			kern_return_t kr;
+
+			if (!grp[g].last_seq[cs])
+				continue;
+			kr = call(8, in, 4, NULL, 0);
+			o += (size_t)snprintf(buf + o, n - o, "%sg%u q%u seq %llu %s", o ? ", " : "", g, cs,
+			    (unsigned long long)grp[g].last_seq[cs], kr == 0 ? "done" : "PENDING");
+		}
 	}
 	pthread_mutex_unlock(&lk);
 	return 0;
@@ -829,6 +855,7 @@ int drmCloseBufferHandle(int fd, uint32_t h)
 	bo[h].size = 0;
 	bo[h].surf = 0;
 	bo[h].fgrp = 0;
+	bo[h].fcs = 0;
 	pthread_mutex_unlock(&lk);
 	return r ? fail(r) : 0;
 }
@@ -958,13 +985,13 @@ static int sameq_on(void)
 	return on;
 }
 
-static int run_syncs_w(const struct drm_panthor_obj_array *a, int wait, uint32_t g, uint64_t seq, uint32_t waitg);
+static int run_syncs_w(const struct drm_panthor_obj_array *a, int wait, uint32_t g, uint32_t cs, uint64_t seq, uint32_t waitg);
 static int run_syncs(const struct drm_panthor_obj_array *a, int wait, uint32_t g, uint64_t seq)
 {
-	return run_syncs_w(a, wait, g, seq, 0);
+	return run_syncs_w(a, wait, g, 0, seq, 0);
 }
 
-static int run_syncs_w(const struct drm_panthor_obj_array *a, int wait, uint32_t g, uint64_t seq, uint32_t waitg)
+static int run_syncs_w(const struct drm_panthor_obj_array *a, int wait, uint32_t g, uint32_t cs, uint64_t seq, uint32_t waitg)
 {
 	for (uint32_t i = 0; i < a->count; i++) {
 		const struct drm_panthor_sync_op *op = (const void *)(uintptr_t)(a->array + (uint64_t)i * a->stride);
@@ -984,11 +1011,12 @@ static int run_syncs_w(const struct drm_panthor_obj_array *a, int wait, uint32_t
 			if (so_wait_point(op->handle, point, now_ns() + 10000000000ull) != 0)
 				return -1;
 		} else if (!wait && is_signal) {
-			trc("sweet_drm_csf: signal so %u point %llu (grp %u seq %llu; was val %llu pending seq %llu -> %llu)\n", op->handle,
-			    (unsigned long long)point, g, (unsigned long long)seq, (unsigned long long)so[op->handle].val,
+			trc("sweet_drm_csf: signal so %u point %llu (grp %u cs %u seq %llu; was val %llu pending seq %llu -> %llu)\n", op->handle,
+			    (unsigned long long)point, g, cs, (unsigned long long)seq, (unsigned long long)so[op->handle].val,
 			    (unsigned long long)so[op->handle].seq, (unsigned long long)so[op->handle].pend_val);
 			if (g && seq) {
 				so[op->handle].grp = g;
+				so[op->handle].cs = cs;
 				so[op->handle].seq = seq;
 				so[op->handle].pend_val = point;
 			} else if (point > so[op->handle].val) {
@@ -1040,28 +1068,30 @@ static int group_submit(struct drm_panthor_group_submit *s)
 		return fail(EINVAL);
 	for (uint32_t i = 0; i < s->queue_submits.count; i++) {
 		struct drm_panthor_queue_submit *q = (void *)(uintptr_t)(s->queue_submits.array + (uint64_t)i * s->queue_submits.stride);
-		uint64_t seq = grp[g].last_seq;
+		uint32_t cs = q->queue_index;
+		uint64_t seq;
 
-		/* PanVK gives each group three subqueues (vertex/tiler, fragment, compute) and submits to
-		 * any of them; the kernel user client has one CS per group, so route every index to it in
-		 * submission order. Real multi-subqueue routing is an M2 gap (docs/research/46). */
-		if (q->queue_index >= 8)
+		/* PanVK gives each group three subqueues (vertex/tiler, fragment, compute) and submits to any
+		 * of them; each has its own kernel CS slot (kernel 0458), its own ring in that VM and its own
+		 * seqno stream. A sync object signalled here waits on that (group, queue) seqno. */
+		if (cs >= MAX_QUEUE)
 			return fail(EINVAL);
-		if (run_syncs_w(&q->syncs, 1, 0, 0, g))
+		seq = grp[g].last_seq[cs];
+		if (run_syncs_w(&q->syncs, 1, 0, 0, 0, g))
 			return -1;
 		if (q->stream_size) {
-			uint64_t in[3] = { g, q->stream_addr, q->stream_size }, out = 0;
-			kern_return_t kr = call(7, in, 3, &out, 1);
+			uint64_t in[4] = { g, q->stream_addr, q->stream_size, cs }, out = 0;
+			kern_return_t kr = call(7, in, 4, &out, 1);
 
 			if (kr) {
-				dbg("sweet_drm_csf: GROUP_SUBMIT stream %#llx size %u -> %#x\n", (unsigned long long)q->stream_addr, q->stream_size, kr);
+				dbg("sweet_drm_csf: GROUP_SUBMIT queue %u stream %#llx size %u -> %#x\n", cs, (unsigned long long)q->stream_addr, q->stream_size, kr);
 				return fail(kr_errno(kr));
 			}
-			seq = grp[g].last_seq = out;
-			trc("sweet_drm_csf: submit group %u stream %#llx size %u -> seq %llu\n", g, (unsigned long long)q->stream_addr,
+			seq = grp[g].last_seq[cs] = out;
+			trc("sweet_drm_csf: submit group %u queue %u stream %#llx size %u -> seq %llu\n", g, cs, (unsigned long long)q->stream_addr,
 			    q->stream_size, (unsigned long long)seq);
 		}
-		if (run_syncs(&q->syncs, 0, seq ? g : 0, seq))
+		if (run_syncs_w(&q->syncs, 0, seq ? g : 0, cs, seq, 0))
 			return -1;
 	}
 	return 0;
@@ -1211,15 +1241,18 @@ int drmIoctl(int fd, unsigned long request, void *arg)
 		uint64_t out = 0;
 		kern_return_t kr;
 
-		/* PanVK creates a CSF group with three queues (vertex/tiler, fragment, compute); the
-		 * kernel user client still exposes one CS per group, so accept the array and create the
-		 * one group. Multi-subqueue routing is a documented gap (kernel 0426, docs/research/46). */
+		/* PanVK creates a CSF group with three queues (vertex/tiler, fragment, compute); the kernel
+		 * programs one CS slot per queue (kernel 0458), so pass the count along. */
 		trc("sweet_drm_csf: GROUP_CREATE queues %u prio %u vm %u\n", c->queues.count, c->priority, c->vm_id);
-		if (c->queues.count < 1 || c->queues.count > 8) {
+		if (c->queues.count < 1 || c->queues.count > MAX_QUEUE) {
 			r = fail(EINVAL);
 			break;
 		}
-		kr = call(5, NULL, 0, &out, 1);
+		{
+			uint64_t qn = c->queues.count;
+
+			kr = call(5, &qn, 1, &out, 1);
+		}
 		if (kr || out == 0 || out > MAX_GRP) {
 			trc("sweet_drm_csf: GROUP_CREATE call kr %d out %llu\n", (int)kr, (unsigned long long)out);
 			r = fail(kr ? kr_errno(kr) : ENOSPC);
@@ -1227,7 +1260,7 @@ int drmIoctl(int fd, unsigned long request, void *arg)
 		}
 		trc("sweet_drm_csf: GROUP_CREATE group %llu\n", (unsigned long long)out);
 		grp[out].used = 1;
-		grp[out].last_seq = 0;
+		memset(grp[out].last_seq, 0, sizeof(grp[out].last_seq));
 		c->group_handle = (uint32_t)out;
 		break;
 	}
