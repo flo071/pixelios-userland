@@ -94,7 +94,7 @@ static mach_port_t (*pIOServiceGetMatchingService)(mach_port_t, const void *);
 static kern_return_t (*pIOServiceOpen)(mach_port_t, mach_port_t, uint32_t, io_connect_t *);
 static kern_return_t (*pIOConnectCallMethod)(io_connect_t, uint32_t, const uint64_t *, uint32_t, const void *, size_t, uint64_t *, uint32_t *, void *, size_t *);
 static kern_return_t (*pIOConnectMapMemory64)(io_connect_t, uint32_t, mach_port_t, uint64_t *, uint64_t *, uint32_t);
-static kern_return_t (*pIOConnectUnmapMemory64)(io_connect_t, uint32_t, mach_port_t, uint64_t);
+static kern_return_t (*pIOConnectUnmapMemory64)(io_connect_t, uint32_t, mach_port_t, uint64_t, uint64_t);
 
 struct sweet_csf_info {	/* bsd/dev/sweet_mali_csf.h (patch 0425) */
 	uint32_t gpu_id, csf_id, l2_features, core_features, tiler_features, mem_features, mmu_features, as_present;
@@ -185,7 +185,7 @@ static int open_client(void)
 	pIOConnectCallMethod = (kern_return_t (*)(io_connect_t, uint32_t, const uint64_t *, uint32_t, const void *, size_t, uint64_t *, uint32_t *, void *, size_t *))
 	    dlsym(k, "IOConnectCallMethod");
 	pIOConnectMapMemory64 = (kern_return_t (*)(io_connect_t, uint32_t, mach_port_t, uint64_t *, uint64_t *, uint32_t))dlsym(k, "IOConnectMapMemory64");
-	pIOConnectUnmapMemory64 = (kern_return_t (*)(io_connect_t, uint32_t, mach_port_t, uint64_t))dlsym(k, "IOConnectUnmapMemory64");
+	pIOConnectUnmapMemory64 = (kern_return_t (*)(io_connect_t, uint32_t, mach_port_t, uint64_t, uint64_t))dlsym(k, "IOConnectUnmapMemory64");
 	if (!pIOServiceMatching || !pIOServiceGetMatchingService || !pIOServiceOpen || !pIOConnectCallMethod || !pIOConnectMapMemory64 || !pIOConnectUnmapMemory64)
 		return fail(ENODEV);
 	svc = pIOServiceGetMatchingService(0, pIOServiceMatching("SweetMaliCSF"));
@@ -822,7 +822,7 @@ int drmCloseBufferHandle(int fd, uint32_t h)
 		return fail(EINVAL);
 	pthread_mutex_lock(&lk);
 	if (bo[h].cpu) {
-		pIOConnectUnmapMemory64(conn, h, mach_task_self_, (uint64_t)(uintptr_t)bo[h].cpu);
+		pIOConnectUnmapMemory64(conn, h, mach_task_self_, (uint64_t)(uintptr_t)bo[h].cpu, bo[h].size);
 		bo[h].cpu = NULL;
 	}
 	int r = kr_errno(call(2, &in, 1, NULL, 0));
@@ -888,7 +888,7 @@ int darwin_drm_bo_unmap(void *addr, size_t size)
 	pthread_mutex_lock(&lk);
 	for (uint32_t h = 1; h <= MAX_BO; h++)
 		if (bo[h].cpu == addr) {
-			pIOConnectUnmapMemory64(conn, h, mach_task_self_, (uint64_t)(uintptr_t)addr);
+			pIOConnectUnmapMemory64(conn, h, mach_task_self_, (uint64_t)(uintptr_t)addr, size);
 			bo[h].cpu = NULL;
 			break;
 		}
