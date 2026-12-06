@@ -1002,6 +1002,15 @@ static int dev_query(struct drm_panthor_dev_query *q)
 
 	memset(&u, 0, sizeof(u));
 	if (q->type == DRM_PANTHOR_DEV_QUERY_GPU_INFO) {
+		static int gpu_logged;
+
+		if (!gpu_logged) {
+			gpu_logged = 1;
+			dbg("sweet_drm_csf: gpu id %#x tiler_features %#x thread_features %#x mem_features %#x mmu_features %#x core_features %#x shader_present %#llx "
+			    "tiler_present %#llx thread_max %u\n", info.gpu_id, info.tiler_features, info.thread_features, info.mem_features,
+			    info.mmu_features, info.core_features, (unsigned long long)info.shader_present, (unsigned long long)info.tiler_present,
+			    info.thread_max_threads);
+		}
 		sz = sizeof(u.g);
 		u.g.gpu_id = info.gpu_id;
 		u.g.csf_id = info.csf_id;
@@ -1181,9 +1190,11 @@ static int heap_create(struct drm_panthor_tiler_heap_create *h)
 		}
 	if (!id || !h->chunk_size || (h->chunk_size & 0xFFF) || !h->initial_chunk_count)
 		return fail(EINVAL);
-	total = 0x4000 + (uint64_t)h->chunk_size * h->initial_chunk_count;	/* context page (16 KiB kernel page) + chunks */
-	trc("sweet_drm_csf: heap %u: chunk %#x x %u (max %u, target %u) = %#llx bytes\n", id, h->chunk_size, h->initial_chunk_count,
-	    h->max_chunks, h->target_in_flight, (unsigned long long)total);
+	unsigned chunks = h->initial_chunk_count;	/* 32-chunk experiment (M4v) did not change the partial render */
+
+	total = 0x4000 + (uint64_t)h->chunk_size * chunks;	/* context page (16 KiB kernel page) + chunks */
+	trc("sweet_drm_csf: heap %u: chunk %#x x %u (asked %u, max %u, target %u) = %#llx bytes\n", id, h->chunk_size, chunks,
+	    h->initial_chunk_count, h->max_chunks, h->target_in_flight, (unsigned long long)total);
 	in[0] = total;
 	if (call(1, in, 1, out, 2)) {
 		dbg("sweet_drm_csf: heap %u: boNew failed\n", id);
@@ -1207,7 +1218,7 @@ static int heap_create(struct drm_panthor_tiler_heap_create *h)
 	}
 	trc("sweet_drm_csf: heap %u: CPU map %p\n", id, (void *)cpu);
 	memset(cpu, 0, 0x4000);	/* heap context (HEAP_CONTEXT_SIZE 32, stride = L2 line), zero */
-	for (uint32_t c = 0; c < h->initial_chunk_count; c++) {	/* chunk c links to chunk c-1 (panthor_alloc_heap_chunk: newest chunk is the list head) */
+	for (uint32_t c = 0; c < chunks; c++) {	/* chunk c links to chunk c-1 (panthor_alloc_heap_chunk: newest chunk is the list head) */
 		uint64_t *hdr = (uint64_t *)(cpu + 0x4000 + (uint64_t)c * h->chunk_size);
 
 		memset(hdr, 0, 64);
@@ -1221,7 +1232,7 @@ static int heap_create(struct drm_panthor_tiler_heap_create *h)
 	heap[id].size = out[1];
 	h->handle = id;
 	h->tiler_heap_ctx_gpu_va = va;
-	h->first_heap_chunk_gpu_va = va + 0x4000 + (uint64_t)(h->initial_chunk_count - 1) * h->chunk_size;
+	h->first_heap_chunk_gpu_va = va + 0x4000 + (uint64_t)(chunks - 1) * h->chunk_size;
 	return 0;
 }
 
