@@ -1042,7 +1042,10 @@ static int group_submit(struct drm_panthor_group_submit *s)
 		struct drm_panthor_queue_submit *q = (void *)(uintptr_t)(s->queue_submits.array + (uint64_t)i * s->queue_submits.stride);
 		uint64_t seq = grp[g].last_seq;
 
-		if (q->queue_index != 0)
+		/* PanVK gives each group three subqueues (vertex/tiler, fragment, compute) and submits to
+		 * any of them; the kernel user client has one CS per group, so route every index to it in
+		 * submission order. Real multi-subqueue routing is an M2 gap (docs/research/46). */
+		if (q->queue_index >= 8)
 			return fail(EINVAL);
 		if (run_syncs_w(&q->syncs, 1, 0, 0, g))
 			return -1;
@@ -1208,15 +1211,21 @@ int drmIoctl(int fd, unsigned long request, void *arg)
 		uint64_t out = 0;
 		kern_return_t kr;
 
-		if (c->queues.count != 1) {
+		/* PanVK creates a CSF group with three queues (vertex/tiler, fragment, compute); the
+		 * kernel user client still exposes one CS per group, so accept the array and create the
+		 * one group. Multi-subqueue routing is a documented gap (kernel 0426, docs/research/46). */
+		trc("sweet_drm_csf: GROUP_CREATE queues %u prio %u vm %u\n", c->queues.count, c->priority, c->vm_id);
+		if (c->queues.count < 1 || c->queues.count > 8) {
 			r = fail(EINVAL);
 			break;
 		}
 		kr = call(5, NULL, 0, &out, 1);
 		if (kr || out == 0 || out > MAX_GRP) {
+			trc("sweet_drm_csf: GROUP_CREATE call kr %d out %llu\n", (int)kr, (unsigned long long)out);
 			r = fail(kr ? kr_errno(kr) : ENOSPC);
 			break;
 		}
+		trc("sweet_drm_csf: GROUP_CREATE group %llu\n", (unsigned long long)out);
 		grp[out].used = 1;
 		grp[out].last_seq = 0;
 		c->group_handle = (uint32_t)out;
