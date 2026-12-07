@@ -491,12 +491,29 @@ static int bind_to_current_texture(const struct sweet_gl_surface *s)
       struct pipe_resource *res = import_resource(s);
       if (!res) {
          int err = errno ? errno : EIO;
+         enum pipe_format pf = surface_pipe_format(s);
+
          sweet_gap("surface", "dma-buf import failed errno %d (pitch alignment / format?)", err);
          {
             static unsigned failed;
-            if (failed < 8) { failed++; fprintf(stderr, "sweetgl: import of surface id %u fmt 0x%x pipe fmt %d %ux%u pitch %u failed: errno %d\n", s->id, (unsigned)s->format, (int)surface_pipe_format(s), s->w, s->h, s->bytes_per_row, err); }
+            if (failed < 8) { failed++; fprintf(stderr, "sweetgl: import of surface id %u fmt 0x%x pipe fmt %d %ux%u pitch %u failed: errno %d\n", s->id, (unsigned)s->format, (int)pf, s->w, s->h, s->bytes_per_row, err); }
          }
          sweet_drm_mali_release_surface(s->id);   /* no-op if Mesa took the handle (its resource free closes it) */
+         /*
+          * Fallback (2026-12-07): Mali rejects a linear import whose pitch is not 64-aligned (or whose
+          * format is unknown). CA's small blur/mask surfaces (23x23 pitch 92, 28x28 pitch 112, 180x179
+          * pitch 720 ...) are exactly that, and losing them left the app drawer without its blur. Sample
+          * them through the copy path (a plain texture uploaded from the CPU mapping) instead of failing
+          * the bind: stale content is better than no surface, and the upload happens per texImageIOSurface.
+          */
+         if (pf != PIPE_FORMAT_NONE && s->cpu != NULL) {
+            static unsigned fellback;
+            if (fellback < 8) { fellback++; fprintf(stderr, "sweetgl: import fallback: surface id %u %ux%u pitch %u -> copy path\n", s->id, s->w, s->h, s->bytes_per_row); }
+            if (upload_surface(s, pf) == 0) {
+               sweet_gap("surface", "import fallback used the copy path (unaligned pitch)");
+               return 0;
+            }
+         }
          return -err;
       }
       e = old;
