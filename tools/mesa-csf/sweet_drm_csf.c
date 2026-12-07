@@ -927,16 +927,23 @@ int drmCloseBufferHandle(int fd, uint32_t h)
 	{
 		static unsigned nclose;
 
-		if (nclose++ < 60)
-			dbg("sweet_drm_csf: bo %u close (cpu %p size %#llx mapsz %#llx)\n", h, bo[h].cpu,
-			    (unsigned long long)bo[h].size, (unsigned long long)bo[h].mapsz);
+		if (nclose++ < 2000)
+			dbg("sweet_drm_csf: close bo %u addr %p mapsz %#llx need %#llx\n", h, bo[h].cpu,
+			    (unsigned long long)bo[h].mapsz, (unsigned long long)bo[h].size);
 	}
-	if (bo[h].cpu) {
-		uint64_t addr = (uint64_t)(uintptr_t)bo[h].cpu, size = bo[h].mapsz ? bo[h].mapsz : bo[h].size;
+	/*
+	 * Do NOT unmap here (M5 experiment): unmapping a fixed-address mapping left the kernel's deallocate
+	 * over a hole (EXC_GUARD at 0x601600000 on CA's 16 KB buffers), even without address reuse and with
+	 * a size guard. Keeping the mapping until the user client closes cannot create a hole; the cost is
+	 * arena growth per ever-mapped BO.
+	 */
+	if (bo[h].cpu && bo[h].size != 0) {
+		static unsigned nkeep;
 
-		pIOConnectUnmapMemory64(conn, h, mach_task_self_, addr, size);
+		if (nkeep++ < 32)
+			dbg("sweet_drm_csf: close bo %u: mapping %p size %#llx kept\n", h, bo[h].cpu,
+			    (unsigned long long)(bo[h].mapsz ? bo[h].mapsz : bo[h].size));
 		bo[h].cpu = NULL;
-		bo_free_put(addr, size);
 	}
 	int r = kr_errno(call(2, &in, 1, NULL, 0));
 	bo[h].size = 0;
@@ -966,7 +973,7 @@ static void *bo_map_locked(uint32_t h)	/* caller holds lk */
 		 */
 		if (bo[h].size >= 0x1000) {
 			uint64_t need = (bo[h].size + 0xFFFFull) & ~0xFFFFull;
-			uint64_t reused = bo_free_take(need);
+			uint64_t reused = 0;	/* bo_free_take(need) disabled: reuse made CA's close unmap an address twice */
 
 			if (reused != 0) {
 				addr = reused;
@@ -1012,6 +1019,13 @@ static void *bo_map_locked(uint32_t h)	/* caller holds lk */
 			addr = 0;
 			sz = 0;
 			kr = pIOConnectMapMemory64(conn, h, mach_task_self_, &addr, &sz, MAP_OPTS);
+		}
+		{
+			static unsigned nmaps;
+
+			if (nmaps++ < 2000)
+				dbg("sweet_drm_csf: map bo %u need %#llx -> addr %#llx size %#llx kr %#x\n", h,
+				    (unsigned long long)bo[h].size, (unsigned long long)addr, (unsigned long long)sz, (unsigned)kr);
 		}
 		trc("sweet_drm_csf: map bo %u -> %#x addr %#llx size %#llx\n", h, kr, (unsigned long long)addr, (unsigned long long)sz);
 		{
