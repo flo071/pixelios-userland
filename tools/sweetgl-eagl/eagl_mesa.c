@@ -1098,6 +1098,23 @@ int sweet_mesa_unit_tex2d_size(unsigned unit, unsigned *w, unsigned *h)
    struct gl_texture_object *t = ctx->Texture.Unit[unit].CurrentTex[TEXTURE_2D_INDEX];
    struct gl_texture_image *img0 = t ? t->Image[0][t->Attrib.BaseLevel] : NULL;
    if (!img0 || !img0->Width || !img0->Height) {
+      /*
+       * 2026-12-07: CoreAnimation fills the *RECTANGLE* target (often the default texture object, name 0)
+       * and the shader rewrite samples 2D, so the 2D slot has no image - the inverse-size uniform stayed
+       * stale and the mask/backdrop sampled one texel (the app drawer stayed black). Fall back to the
+       * RECT image's size on the same unit: same storage, the rewrite only needs the dimensions.
+       */
+      struct gl_texture_object *r0 = ctx->Texture.Unit[unit].CurrentTex[TEXTURE_RECT_INDEX];
+      struct gl_texture_image *rimg = r0 ? r0->Image[0][r0->Attrib.BaseLevel] : NULL;
+
+      if (rimg && rimg->Width && rimg->Height) {
+         *w = rimg->Width;
+         *h = rimg->Height;
+         { static unsigned fromrect; if (fromrect < 8) { fromrect++; fprintf(stderr, "sweetgl: rect unit %u %ux%u from the RECTANGLE image (2D slot empty)\n", unit, *w, *h); } }
+         return 1;
+      }
+   }
+   if (!img0 || !img0->Width || !img0->Height) {
       /* diagnostic: a texture left on the RECTANGLE target while the rewritten shader samples 2D would read the default texture (GAP) */
       static int nr;
       struct gl_texture_object *r = ctx->Texture.Unit[unit].CurrentTex[TEXTURE_RECT_INDEX];
