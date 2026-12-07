@@ -64,6 +64,18 @@ __attribute__((constructor)) static void sweetgl_main(void)
 		if (ef) fclose(ef);
 	}
 
+	/*
+	 * Install the swizzles FIRST. The user-client probe below waits up to 2 s for the driver (and the
+	 * connection can be busy while another process opens it), and CoreAnimation creates its first
+	 * EAGLContext during early initialization: with the probe first, CA ran before the swizzles were in
+	 * place, got no context and stayed on the CPU renderer (the blurry-UI race, docs/research/46 s.4g).
+	 * sweet_eagl_install() only needs the ObjC classes and the static backend table, so it is safe here.
+	 */
+	int r = sweet_eagl_install();
+	sweetgl_state = r == 0 ? 1 : r;
+	if (r) slog("sweetgl: EAGLContext swizzles NOT installed (%d %s)", r, strerror(-r));
+	else slog("sweetgl: EAGLContext swizzles installed (initWithAPI: now returns Mesa/panfrost contexts)");
+
 	/* The user client is exclusive (second client = EBUSY) and may appear late (ENODEV): wait up to 2 s, then give up [guess: enough] */
 	int fd = -1;
 	for (int i = 0; i < 10; i++) {
@@ -74,14 +86,9 @@ __attribute__((constructor)) static void sweetgl_main(void)
 	if (fd < 0) {
 		int e = errno;
 		sweetgl_state = -e;
-		slog("sweetgl: SweetMali user client unavailable (errno %d %s): NOT installing, CoreAnimation keeps the CPU renderer", e, strerror(e));
+		slog("sweetgl: SweetMali user client unavailable (errno %d %s): the swizzles are installed but no context can open the GPU", e, strerror(e));
 		return;
 	}
 	close(fd);   /* only a probe: the connection stays open inside sweet_drm_mali, Mesa asks for its own dup later */
 	slog("sweetgl: SweetMali user client open");
-
-	int r = sweet_eagl_install();
-	sweetgl_state = r == 0 ? 1 : r;
-	if (r) slog("sweetgl: EAGLContext swizzles NOT installed (%d %s)", r, strerror(-r));
-	else slog("sweetgl: EAGLContext swizzles installed (initWithAPI: now returns Mesa/panfrost contexts)");
 }
