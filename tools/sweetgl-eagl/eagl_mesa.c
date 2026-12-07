@@ -1119,6 +1119,16 @@ int sweet_mesa_unit_tex2d_size(unsigned unit, unsigned *w, unsigned *h)
       static int nr;
       struct gl_texture_object *r = ctx->Texture.Unit[unit].CurrentTex[TEXTURE_RECT_INDEX];
       if (r && r->Name && nr < 8) { nr++; fprintf(stderr, "sweetgl: GAP rect unit %u: no 2D texture, RECT target holds tex %u (shader samples 2D)\n", unit, r->Name); }
+      if (nr < 8) {   /* 2026-12-07: unit 1 is the one CA's backdrop/mask program samples; say what is there */
+         struct gl_texture_object *t2 = ctx->Texture.Unit[unit].CurrentTex[TEXTURE_2D_INDEX];
+         struct gl_texture_object *tr = ctx->Texture.Unit[unit].CurrentTex[TEXTURE_RECT_INDEX];
+         struct gl_texture_image *i2 = t2 ? t2->Image[0][t2->Attrib.BaseLevel] : NULL;
+         struct gl_texture_image *ir = tr ? tr->Image[0][tr->Attrib.BaseLevel] : NULL;
+
+         fprintf(stderr, "sweetgl: rect unit %u detail: 2D obj %p tex %u img %p %ux%u | RECT obj %p tex %u img %p %ux%u\n",
+             unit, (void *)t2, t2 ? t2->Name : 0, (void *)i2, i2 ? i2->Width : 0, i2 ? i2->Height : 0,
+             (void *)tr, tr ? tr->Name : 0, (void *)ir, ir ? ir->Width : 0, ir ? ir->Height : 0);
+      }
       if (nr < 40) {   /* where is the texture then: every non-default binding of units 0..7 */
          char b[512]; int o = 0;
          nr++;
@@ -1205,7 +1215,7 @@ void sweet_mesa_note_draw(void)
 #define PT_MAX 4
 /* src: our own reference to the display surface's resource (run e4f: the import cache (32 entries, LRU) evicted the display surfaces once
  * CA had imported enough textures; the refresh looked them up there, found nothing and stopped after 57 blits: the panel froze) */
-static struct { uint32_t disp, sw, sh, idle; uint64_t wmark; IOSurfaceRef surf; struct pipe_resource *res, *src; } pt[PT_MAX];   /* idle: flushes since its last blit */
+static struct { uint32_t disp, sw, sh, idle, defer; uint64_t wmark; IOSurfaceRef surf; struct pipe_resource *res, *src; } pt[PT_MAX];   /* idle: flushes since its last blit; defer: blit at the next flush */
 /* cheetah build only (tools/mesa-csf/pan_writer_probe.c): 1 = the context has an unsubmitted write to the BO behind res, 0 = none, -1 = unknown */
 extern int sweet_pan_bo_written(struct pipe_context *pipe, struct pipe_resource *res) __attribute__((weak));
 /* cheetah build only (sweet_drm_csf.c): GPU writes submitted to an imported surface so far */
@@ -1215,6 +1225,9 @@ static uint32_t pt_conn, pt_sw, pt_sh, pt_lw, pt_lh, pt_next_evict;
 /* direct mode (SWEETGL_PANELTWIN=2, stage e5): the "twin" is the panel surface itself (kernel 0427 selector 120 out[8]; SweetMaliCSF maps it
  * without cache operations): the GPU scales CA's frame straight into the panel memory and the kernel copies nothing */
 static int pt_direct;
+static int pt_always;   /* SWEETGL_TWINALWAYS=1: re-scale every twin at every flush (diagnostic) */
+static int pt_finish_before;   /* SWEETGL_TWINFINISH=1: wait for the GPU before the twin blit (ordering diagnostic) */
+static int pt_defer;   /* SWEETGL_TWINDEFER=1: blit a twin at the NEXT flush, when the frame's draws are surely complete */
 static uint32_t pt_panel_id;
 static int32_t pt_panx, pt_pany;
 static struct pipe_resource *pt_panel;
@@ -1273,6 +1286,9 @@ static int pt_setup(void)
          }
       }
    }
+   pt_always = getenv("SWEETGL_TWINALWAYS") && getenv("SWEETGL_TWINALWAYS")[0] == '1';
+   pt_finish_before = getenv("SWEETGL_TWINFINISH") && getenv("SWEETGL_TWINFINISH")[0] == '1';
+   pt_defer = getenv("SWEETGL_TWINDEFER") && getenv("SWEETGL_TWINDEFER")[0] == '1';
    fprintf(stderr, "sweetgl: panel twin ON: panel %llux%llu, logical %llux%llu, twin %ux%u at %lld,%lld\n", (unsigned long long)out[0],
            (unsigned long long)out[1], (unsigned long long)out[2], (unsigned long long)out[3], pt_sw, pt_sh, (long long)out[6], (long long)out[7]);
    return 0;
@@ -1422,6 +1438,16 @@ static int pt_refresh(void)
 {
    GET_CURRENT_CONTEXT(ctx);
    int n = 0;
+
+   /*
+    * Diagnostic (2026-12-07): the folder animation and the App Library scroll show a black band that moves
+    * out - the twin blit reads a display surface whose draws have not completed (the render/copy ordering
+    * race between CA's frame and our blit). SWEETGL_TWINFINISH=1 waits for the GPU before blitting; if the
+    * band goes away, the fix is an explicit fence instead of the (slow) full finish.
+    */
+   if (pt_finish_before && ctx != NULL && ctx->pipe != NULL) {
+      st_finish(ctx);
+   }
    for (int j = 0; j < PT_MAX; j++) {
       if (!pt[j].res || !pt[j].src)
          continue;
@@ -1441,11 +1467,20 @@ static int pt_refresh(void)
             w = 1;
          }
       }
-      if (pt_direct) {
+      if (pt_defer) {
+         if (!pt[j].defer) {
+            if (w == 1 || pt_always || ++pt[j].idle >= 3) {
+               pt[j].defer = 1;	/* this frame is still being drawn: blit it at the next flush */
+               pt[j].idle = 0;
+            }
+            continue;
+         }
+         pt[j].defer = 0;		/* the previous frame's draws have completed by now */
+      } else if (pt_direct) {
          /* the panel shows whatever is blitted last: only the frame CA drew now, never an older buffer (no periodic refresh), one per flush */
          if (w != 1 || n > 0)
             continue;
-      } else if (w == 0 && ++pt[j].idle < 3) {
+      } else if (!pt_always && w == 0 && ++pt[j].idle < 3) {
          continue;
       }
       pt[j].idle = 0;
