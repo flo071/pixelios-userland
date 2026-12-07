@@ -45,8 +45,18 @@ static void slog(const char *fmt, ...)
 __attribute__((constructor)) static void sweetgl_main(void)
 {
 	const char *prog = getprogname();
-	/* DYLD_INSERT_LIBRARIES is inherited by backboardd's children: act only in backboardd (SWEETGL_FORCE=1: any process, for tests) */
-	if (strcmp(prog, "backboardd") != 0 && !getenv("SWEETGL_FORCE")) return;
+	/*
+	 * DYLD_INSERT_LIBRARIES is inherited by backboardd's children: act only where CoreAnimation renders.
+	 * backboardd composites the display; SpringBoard renders its own layers (CA::Render::Context) - with
+	 * only backboardd active, SpringBoard's CA content fell back to the CPU renderer, which draws no
+	 * backdrop blur (the app drawer stayed black, 2026-12-07). SWEETGL_PROCS (space separated) overrides
+	 * the list, SWEETGL_FORCE=1 means any process (tests).
+	 */
+	const char *procs = getenv("SWEETGL_PROCS");
+	int allowed = procs != NULL ? strstr(procs, prog) != NULL : strcmp(prog, "backboardd") == 0 ||
+	    strcmp(prog, "SpringBoard") == 0;
+
+	if (!allowed && !getenv("SWEETGL_FORCE")) return;
 	if (getenv("SWEETGL_DISABLE")) { slog("sweetgl: SWEETGL_DISABLE set, not installing"); return; }
 	slog("sweetgl: loaded in %s pid %d", prog, getpid());
 	{	/* sprint GPU 2026-11-10 hot-reload A/B: /private/var/dev/sweetgl-env holds NAME=VALUE lines (VALUE empty = unset) applied before Mesa reads its
