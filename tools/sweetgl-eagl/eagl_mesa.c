@@ -506,13 +506,31 @@ static int bind_to_current_texture(const struct sweet_gl_surface *s)
           * them through the copy path (a plain texture uploaded from the CPU mapping) instead of failing
           * the bind: stale content is better than no surface, and the upload happens per texImageIOSurface.
           */
-         if (pf != PIPE_FORMAT_NONE && s->cpu != NULL) {
-            static unsigned fellback;
-            if (fellback < 8) { fellback++; fprintf(stderr, "sweetgl: import fallback: surface id %u %ux%u pitch %u -> copy path\n", s->id, s->w, s->h, s->bytes_per_row); }
-            if (upload_surface(s, pf) == 0) {
-               sweet_gap("surface", "import fallback used the copy path (unaligned pitch)");
-               return 0;
+         if (pf != PIPE_FORMAT_NONE) {
+            /*
+             * The attach path carries no CPU address; look the surface up by id and lock it, so the copy
+             * path can read it (CA's small blur/LUT surfaces are sampled only).
+             */
+            struct sweet_gl_surface tmp = *s;
+            IOSurfaceRef ref = s->cpu == NULL && s->id != 0 ? IOSurfaceLookup((IOSurfaceID)s->id) : NULL;
+            int locked = 0;
+
+            if (ref != NULL && IOSurfaceLock(ref, kIOSurfaceLockReadOnly, NULL) == 0) {
+               locked = 1;
+               tmp.cpu = IOSurfaceGetBaseAddress(ref);
             }
+            if (tmp.cpu != NULL) {
+               static unsigned fellback;
+               if (fellback < 8) { fellback++; fprintf(stderr, "sweetgl: import fallback: surface id %u %ux%u pitch %u -> copy path\n", s->id, s->w, s->h, s->bytes_per_row); }
+               if (upload_surface(&tmp, pf) == 0) {
+                  sweet_gap("surface", "import fallback used the copy path (unaligned pitch)");
+                  if (locked) IOSurfaceUnlock(ref, kIOSurfaceLockReadOnly, NULL);
+                  if (ref != NULL) CFRelease(ref);
+                  return 0;
+               }
+            }
+            if (locked) IOSurfaceUnlock(ref, kIOSurfaceLockReadOnly, NULL);
+            if (ref != NULL) CFRelease(ref);
          }
          return -err;
       }
