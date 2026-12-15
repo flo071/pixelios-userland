@@ -8,6 +8,10 @@
  * classifies built-in devices by an exact UID compare ("Codec", "Speaker", ...; "Speaker" -> Device_Speaker -> port 'pspk') and
  * has no case for transport 'bltn', so "PixOSSpeaker_UID" was skipped ("PhysicalDevice to add could not be created", INFO level)
  * and no route existed (run pa3: "Route change failed: nort."). Static RE 2026-12-03, not yet confirmed on the phone.
+ * Second device, UID "Hawking" (silent stereo input): the factory maps that UID to Device_Hawking, whose port 'phki' is the only
+ * source of the alternate VAD 'vhaw' ("VirtualAudioDevice_Hawking"). VirtualAudio marks vhaw Mandatory and its only abstract route
+ * is [ phki / pap ], so every playback route, Bluetooth A2DP included, failed its alternate-route recursion and fell back to
+ * Null_Device (run bt7, 2026-12-15, RoutingManager.cpp:4383/4425/4446; factory compare at 0x220be4 against CFSTR("Hawking")).
  * Written from the public AudioServerPlugIn.h API (macOS SDK); no Apple sample code. Logs with CFLog ("PixOSAudio: ...") into mediaserverd's unified log.
  */
 #include <CoreAudio/AudioServerPlugIn.h>
@@ -20,12 +24,15 @@
 #include <string.h>
 
 #define PA_FACTORY  "6A0D8F3E-2C4B-4F71-9A1E-3B5C7D9E1F20"
-enum { kObjPlugIn = kAudioObjectPlugInObject, kObjDevice = 2, kObjStream = 3, kObjVolume = 4 };
+enum { kObjPlugIn = kAudioObjectPlugInObject, kObjDevice = 2, kObjStream = 3, kObjVolume = 4, kObjHawk = 5, kObjHawkIn = 6 };
+#define PA_IS_DEV(o)    ((o) == kObjDevice || (o) == kObjHawk)
+#define PA_IS_STREAM(o) ((o) == kObjStream || (o) == kObjHawkIn)
 #define PA_RATE     48000.0
 #define PA_CH       2
 #define PA_ZTS      16384u          /* frames per zero-time-stamp period (a ring of this size in the IO model) */
 
 #define PA_UID "Speaker"
+#define PA_UID_HAWK "Hawking"
 
 /* CFLog (CoreFoundation, writes to the unified log of the hosting mediaserverd, which tools/sweetoslog streams): os_log itself
  * resolves to the deprecated _os_log_internal with this SDK/target pair */
@@ -162,10 +169,11 @@ pa_size(AudioObjectID obj, const AudioObjectPropertyAddress *a)
 	case kAudioObjectPropertyName: case kAudioObjectPropertyManufacturer: case kAudioDevicePropertyDeviceUID: case kAudioDevicePropertyModelUID:
 	case kAudioPlugInPropertyResourceBundle: return sizeof(CFStringRef);
 	case kAudioObjectPropertyOwnedObjects:
-		return obj == kObjPlugIn ? sizeof(AudioObjectID) : obj == kObjDevice ? 2 * sizeof(AudioObjectID) : 0;
-	case kAudioPlugInPropertyDeviceList: case kAudioPlugInPropertyTranslateUIDToDevice: return sizeof(AudioObjectID);
-	case kAudioDevicePropertyStreams: return a->mScope == kAudioObjectPropertyScopeInput ? 0 : sizeof(AudioObjectID);
-	case kAudioObjectPropertyControlList: return sizeof(AudioObjectID);
+		return obj == kObjPlugIn ? 2 * sizeof(AudioObjectID) : obj == kObjDevice ? 2 * sizeof(AudioObjectID) : obj == kObjHawk ? sizeof(AudioObjectID) : 0;
+	case kAudioPlugInPropertyDeviceList: return 2 * sizeof(AudioObjectID);
+	case kAudioPlugInPropertyTranslateUIDToDevice: return sizeof(AudioObjectID);
+	case kAudioDevicePropertyStreams: return (a->mScope == kAudioObjectPropertyScopeInput) == (obj == kObjHawk) ? sizeof(AudioObjectID) : 0;
+	case kAudioObjectPropertyControlList: return obj == kObjHawk ? 0 : sizeof(AudioObjectID);
 	case kAudioDevicePropertyRelatedDevices: return sizeof(AudioObjectID);
 	case kAudioDevicePropertyNominalSampleRate: return sizeof(Float64);
 	case kAudioDevicePropertyAvailableNominalSampleRates: return sizeof(AudioValueRange);
@@ -190,7 +198,7 @@ pa_HasProperty(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid, const
 		case kAudioPlugInPropertyResourceBundle: return true;
 		}
 		break;
-	case kObjDevice:
+	case kObjDevice: case kObjHawk:
 		switch (a->mSelector) {
 		case kAudioObjectPropertyBaseClass: case kAudioObjectPropertyClass: case kAudioObjectPropertyOwner: case kAudioObjectPropertyName:
 		case kAudioObjectPropertyManufacturer: case kAudioObjectPropertyOwnedObjects: case kAudioDevicePropertyDeviceUID:
@@ -203,7 +211,7 @@ pa_HasProperty(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid, const
 			return true;
 		}
 		break;
-	case kObjStream:
+	case kObjStream: case kObjHawkIn:
 		switch (a->mSelector) {
 		case kAudioObjectPropertyBaseClass: case kAudioObjectPropertyClass: case kAudioObjectPropertyOwner: case kAudioStreamPropertyIsActive:
 		case kAudioStreamPropertyDirection: case kAudioStreamPropertyTerminalType: case kAudioStreamPropertyStartingChannel:
@@ -229,8 +237,8 @@ pa_IsPropertySettable(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid
 		return kAudioHardwareUnknownPropertyError;
 	}
 	*out = (obj == kObjVolume && (a->mSelector == kAudioLevelControlPropertyScalarValue || a->mSelector == kAudioLevelControlPropertyDecibelValue)) ||
-	    (obj == kObjDevice && a->mSelector == kAudioDevicePropertyNominalSampleRate) ||
-	    (obj == kObjStream && (a->mSelector == kAudioStreamPropertyVirtualFormat || a->mSelector == kAudioStreamPropertyPhysicalFormat));
+	    (PA_IS_DEV(obj) && a->mSelector == kAudioDevicePropertyNominalSampleRate) ||
+	    (PA_IS_STREAM(obj) && (a->mSelector == kAudioStreamPropertyVirtualFormat || a->mSelector == kAudioStreamPropertyPhysicalFormat));
 	return 0;
 }
 
@@ -260,21 +268,41 @@ pa_GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid, c
 		case kAudioObjectPropertyClass: PA_RET(AudioClassID, kAudioPlugInClassID);
 		case kAudioObjectPropertyOwner: PA_RET(AudioObjectID, kAudioObjectUnknown);
 		case kAudioObjectPropertyManufacturer: PA_RET(CFStringRef, CFSTR("PixOS"));
-		case kAudioObjectPropertyOwnedObjects: case kAudioPlugInPropertyDeviceList: PA_RET(AudioObjectID, kObjDevice);
-		case kAudioPlugInPropertyTranslateUIDToDevice:
-			PA_RET(AudioObjectID, (qs == sizeof(CFStringRef) && CFEqual(*(const CFStringRef *)q, CFSTR(PA_UID))) ? kObjDevice : kAudioObjectUnknown);
+		case kAudioObjectPropertyOwnedObjects: case kAudioPlugInPropertyDeviceList:
+			if (in < 2 * sizeof(AudioObjectID)) {
+				return kAudioHardwareBadPropertySizeError;
+			}
+			((AudioObjectID *)data)[0] = kObjDevice;
+			((AudioObjectID *)data)[1] = kObjHawk;
+			*out = 2 * sizeof(AudioObjectID);
+			return 0;
+		case kAudioPlugInPropertyTranslateUIDToDevice: {
+			AudioObjectID r = kAudioObjectUnknown;
+
+			if (qs == sizeof(CFStringRef) && CFEqual(*(const CFStringRef *)q, CFSTR(PA_UID))) {
+				r = kObjDevice;
+			} else if (qs == sizeof(CFStringRef) && CFEqual(*(const CFStringRef *)q, CFSTR(PA_UID_HAWK))) {
+				r = kObjHawk;
+			}
+			PA_RET(AudioObjectID, r);
+		}
 		case kAudioPlugInPropertyResourceBundle: PA_RET(CFStringRef, CFSTR(""));
 		}
-	} else if (obj == kObjDevice) {
+	} else if (PA_IS_DEV(obj)) {
+		Boolean hawk = obj == kObjHawk;
+
 		switch (sel) {
 		case kAudioObjectPropertyBaseClass: PA_RET(AudioClassID, kAudioObjectClassID);
 		case kAudioObjectPropertyClass: PA_RET(AudioClassID, kAudioDeviceClassID);
 		case kAudioObjectPropertyOwner: PA_RET(AudioObjectID, kObjPlugIn);
-		case kAudioObjectPropertyName: PA_RET(CFStringRef, CFSTR("Speaker"));
+		case kAudioObjectPropertyName: PA_RET(CFStringRef, hawk ? CFSTR("Hawking") : CFSTR("Speaker"));
 		case kAudioObjectPropertyManufacturer: PA_RET(CFStringRef, CFSTR("PixOS"));
-		case kAudioDevicePropertyDeviceUID: PA_RET(CFStringRef, CFSTR(PA_UID));
-		case kAudioDevicePropertyModelUID: PA_RET(CFStringRef, CFSTR("PixOSSpeaker_Model"));
+		case kAudioDevicePropertyDeviceUID: PA_RET(CFStringRef, hawk ? CFSTR(PA_UID_HAWK) : CFSTR(PA_UID));
+		case kAudioDevicePropertyModelUID: PA_RET(CFStringRef, hawk ? CFSTR("PixOSHawking_Model") : CFSTR("PixOSSpeaker_Model"));
 		case kAudioObjectPropertyOwnedObjects:
+			if (hawk) {
+				PA_RET(AudioObjectID, kObjHawkIn);
+			}
 			if (in < 2 * sizeof(AudioObjectID)) {
 				return kAudioHardwareBadPropertySizeError;
 			}
@@ -283,20 +311,25 @@ pa_GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid, c
 			*out = 2 * sizeof(AudioObjectID);
 			return 0;
 		case kAudioDevicePropertyTransportType: PA_RET(UInt32, kAudioDeviceTransportTypeBuiltIn);
-		case kAudioDevicePropertyRelatedDevices: PA_RET(AudioObjectID, kObjDevice);
+		case kAudioDevicePropertyRelatedDevices: PA_RET(AudioObjectID, obj);
 		case kAudioDevicePropertyClockDomain: PA_RET(UInt32, 0);
 		case kAudioDevicePropertyDeviceIsAlive: PA_RET(UInt32, 1);
 		case kAudioDevicePropertyDeviceIsRunning: PA_RET(UInt32, pa_io_clients > 0);
 		case kAudioDevicePropertyDeviceCanBeDefaultDevice: case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
-			PA_RET(UInt32, a->mScope != kAudioObjectPropertyScopeInput);
+			PA_RET(UInt32, !hawk && a->mScope != kAudioObjectPropertyScopeInput);
 		case kAudioDevicePropertyLatency: case kAudioDevicePropertySafetyOffset: PA_RET(UInt32, 0);
 		case kAudioDevicePropertyStreams:
-			if (a->mScope == kAudioObjectPropertyScopeInput) {
+			if ((a->mScope == kAudioObjectPropertyScopeInput) != hawk) {
 				*out = 0;
 				return 0;
 			}
-			PA_RET(AudioObjectID, kObjStream);
-		case kAudioObjectPropertyControlList: PA_RET(AudioObjectID, kObjVolume);
+			PA_RET(AudioObjectID, hawk ? kObjHawkIn : kObjStream);
+		case kAudioObjectPropertyControlList:
+			if (hawk) {
+				*out = 0;
+				return 0;
+			}
+			PA_RET(AudioObjectID, kObjVolume);
 		case kAudioDevicePropertyNominalSampleRate: PA_RET(Float64, PA_RATE);
 		case kAudioDevicePropertyAvailableNominalSampleRates: { AudioValueRange r = { PA_RATE, PA_RATE }; PA_RET(AudioValueRange, r); }
 		case kAudioDevicePropertyIsHidden: PA_RET(UInt32, 0);
@@ -310,14 +343,16 @@ pa_GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid, c
 			*out = 2 * sizeof(UInt32);
 			return 0;
 		}
-	} else if (obj == kObjStream) {
+	} else if (PA_IS_STREAM(obj)) {
+		Boolean in_stream = obj == kObjHawkIn;
+
 		switch (sel) {
 		case kAudioObjectPropertyBaseClass: PA_RET(AudioClassID, kAudioObjectClassID);
 		case kAudioObjectPropertyClass: PA_RET(AudioClassID, kAudioStreamClassID);
-		case kAudioObjectPropertyOwner: PA_RET(AudioObjectID, kObjDevice);
+		case kAudioObjectPropertyOwner: PA_RET(AudioObjectID, in_stream ? kObjHawk : kObjDevice);
 		case kAudioStreamPropertyIsActive: PA_RET(UInt32, 1);
-		case kAudioStreamPropertyDirection: PA_RET(UInt32, 0);
-		case kAudioStreamPropertyTerminalType: PA_RET(UInt32, kAudioStreamTerminalTypeSpeaker);
+		case kAudioStreamPropertyDirection: PA_RET(UInt32, in_stream ? 1 : 0);
+		case kAudioStreamPropertyTerminalType: PA_RET(UInt32, in_stream ? kAudioStreamTerminalTypeMicrophone : kAudioStreamTerminalTypeSpeaker);
 		case kAudioStreamPropertyStartingChannel: PA_RET(UInt32, 1);
 		case kAudioStreamPropertyLatency: PA_RET(UInt32, 0);
 		case kAudioStreamPropertyVirtualFormat: case kAudioStreamPropertyPhysicalFormat: PA_RET(AudioStreamBasicDescription, pa_format());
@@ -360,8 +395,8 @@ pa_SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid, c
 		}
 		return 0;
 	}
-	if ((obj == kObjDevice && a->mSelector == kAudioDevicePropertyNominalSampleRate) ||
-	    (obj == kObjStream && (a->mSelector == kAudioStreamPropertyVirtualFormat || a->mSelector == kAudioStreamPropertyPhysicalFormat))) {
+	if ((PA_IS_DEV(obj) && a->mSelector == kAudioDevicePropertyNominalSampleRate) ||
+	    (PA_IS_STREAM(obj) && (a->mSelector == kAudioStreamPropertyVirtualFormat || a->mSelector == kAudioStreamPropertyPhysicalFormat))) {
 		return 0;       /* one fixed format: accepted as is */
 	}
 	pa_log("SetPropertyData obj %u sel '%.4s' refused", obj, (const char *)&a->mSelector);
@@ -416,8 +451,8 @@ pa_GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 clie
 static OSStatus
 pa_WillDoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client, UInt32 op, Boolean *will, Boolean *inplace)
 {
-	(void)d; (void)dev; (void)client;
-	*will = op == kAudioServerPlugInIOOperationWriteMix;
+	(void)d; (void)client;
+	*will = op == (dev == kObjHawk ? kAudioServerPlugInIOOperationReadInput : kAudioServerPlugInIOOperationWriteMix);
 	*inplace = true;
 	return 0;
 }
@@ -427,7 +462,11 @@ static OSStatus pa_BeginIOOperation(AudioServerPlugInDriverRef d, AudioObjectID 
 static OSStatus
 pa_DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev, AudioObjectID st, UInt32 client, UInt32 op, UInt32 n, const AudioServerPlugInIOCycleInfo *ci, void *main, void *sec)
 {
-	(void)d; (void)dev; (void)st; (void)client; (void)ci; (void)main; (void)sec;
+	(void)d; (void)dev; (void)st; (void)client; (void)ci; (void)sec;
+	if (op == kAudioServerPlugInIOOperationReadInput && main != NULL) {
+		memset(main, 0, (size_t)n * 4 * PA_CH);      /* Hawking input: silence */
+		return 0;
+	}
 	if (op == kAudioServerPlugInIOOperationWriteMix) {
 		if (pa_frames_written == 0) {
 			pa_log("first WriteMix (%u frames): audio reaches the device (discarded for now)", n);

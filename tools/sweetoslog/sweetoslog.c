@@ -312,7 +312,10 @@ attach(int32_t pid, const char *name)
 		     * played, and the pixtone lines were dropped with them */
 		    strstr(m, "AudioQueueObject.cpp:4940") != NULL || strstr(m, "AudioQueueObject.cpp:5893") != NULL ||
 		    strstr(m, "AudioQueueObject.cpp:5927") != NULL || strstr(m, "CAReportingClient") != NULL ||
-		    strstr(m, "CMSUtility_GetCurrentConsolidatedPlayingState") != NULL || strstr(m, "MediaSafetyNet") != NULL)) {
+		    strstr(m, "CMSUtility_GetCurrentConsolidatedPlayingState") != NULL || strstr(m, "MediaSafetyNet") != NULL ||
+		    /* the routing trace's per-alternate-VAD checks and mode rejections (thousands per activation, run bt3) */
+		    strstr(m, "alternate device specification") != NULL || strstr(m, "Failed to build an alternate") != NULL ||
+		    (strstr(m, "Mode ") != NULL && strstr(m, "is disallowed in abstract route") != NULL))) {
 			free(m);
 			return true;
 		}
