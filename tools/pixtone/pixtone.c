@@ -28,7 +28,14 @@
  * default, read once through RunTimeDefaults with CFPreferencesGetAppIntegerValue at 0xa672c, or property 'iede' == 1 and
  * [device+0x1b8] == 1). pixtone sets the default for user mobile (mediaserverd's user) at start; it is read once per
  * mediaserverd, at the first A2DP port, and stays on userdata. A2DP=2 removes it.
- * Usage: pixtone [DELAY [PERIOD [DUR [RING [TRACE [A2DP]]]]]]   (defaults 90 30 5 1 0 1)
+ *
+ * Route pick (PICK=1, default 1): with the A2DP port routable, VirtualAudio builds [pap/phpB] but still activates the Null device for
+ * the Playback session (run bt4 2026-12-15: "Attempting to activate with concrete route(s) ... destination: 'pnul'"); iOS does not
+ * switch to a newly connected sink by itself, a user picks it in Control Center. pixtone does what that picker does: it asks
+ * AVSystemController (private, MediaExperience/Celestial) for pickableRoutesForCategory:"Audio/Video" andMode:"Default", logs every
+ * route, and sets the first one whose description names a Bluetooth A2DP port ("-tacl", "-btaudio" or "BluetoothA2DP") as
+ * AVSystemController_PickedRouteAttribute, once per cycle while it is not picked yet.
+ * Usage: pixtone [DELAY [PERIOD [DUR [RING [TRACE [A2DP [PICK]]]]]]]   (defaults 90 30 5 1 0 1 1)
  */
 #include <dlfcn.h>
 #include <notify.h>
@@ -69,6 +76,7 @@ static void *p_msg;     /* objc_msgSend, cast per call */
 #define MSG0(r, o, s)           (((r (*)(id, SEL))p_msg)((o), p_sel(s)))
 #define MSG1(r, o, s, a)        (((r (*)(id, SEL, __typeof__(a)))p_msg)((o), p_sel(s), (a)))
 #define MSG2(r, o, s, a, b)     (((r (*)(id, SEL, __typeof__(a), __typeof__(b)))p_msg)((o), p_sel(s), (a), (b)))
+#define MSG3(r, o, s, a, b, c)  (((r (*)(id, SEL, __typeof__(a), __typeof__(b), __typeof__(c)))p_msg)((o), p_sel(s), (a), (b), (c)))
 
 static const char *
 cstr(id nsstring)
@@ -189,6 +197,64 @@ autoroute(int on)
 	    before ? "set" : "unset", ok, after ? "set" : "unset");
 }
 
+/* pick the first Bluetooth A2DP route from AVSystemController's pickable routes (see PICK above); logs what it saw */
+static void
+pickbt(int cycle)
+{
+	static void *me, *cel;
+	if (me == NULL && cel == NULL) {
+		me = dlopen("/System/Library/PrivateFrameworks/MediaExperience.framework/MediaExperience", RTLD_NOW);
+		cel = dlopen("/System/Library/PrivateFrameworks/Celestial.framework/Celestial", RTLD_NOW);
+	}
+	id cls = p_getClass("AVSystemController");
+	id *pickedkey = dlsym(RTLD_DEFAULT, "AVSystemController_PickedRouteAttribute");
+	void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_NOW);
+	CFStringRef (*mk)(CFAllocatorRef, const char *, CFStringEncoding) = dlsym(cf ? cf : RTLD_DEFAULT, "CFStringCreateWithCString");
+
+	if (cls == NULL || pickedkey == NULL || mk == NULL) {
+		out("pick GAP: MediaExperience %p Celestial %p class %p key %p", me, cel, cls, (void *)pickedkey);
+		return;
+	}
+	id ctl = MSG0(id, cls, "sharedAVSystemController");
+	id cat = (id)mk(NULL, "Audio/Video", kCFStringEncodingUTF8), mode = (id)mk(NULL, "Default", kCFStringEncodingUTF8);
+	id routes = ctl != NULL ? MSG2(id, ctl, "pickableRoutesForCategory:andMode:", cat, mode) : NULL;
+	unsigned long n = routes != NULL ? MSG0(unsigned long, routes, "count") : 0;
+	id bt = NULL;
+
+	out("pick cycle %d: controller %p, %lu pickable routes", cycle, ctl, n);
+	for (unsigned long i = 0; i < n; i++) {
+		id r = MSG1(id, routes, "objectAtIndex:", i);
+		const char *d = cstr(MSG0(id, r, "description"));
+		char flat[300];
+		size_t k = 0;
+
+		for (const char *p = d; *p && k < sizeof(flat) - 1; p++) {        /* one line: newlines and runs of spaces collapse */
+			char c = (*p == '\n' || *p == '\t') ? ' ' : *p;
+			if (c == ' ' && k > 0 && flat[k - 1] == ' ') {
+				continue;
+			}
+			flat[k++] = c;
+		}
+		flat[k] = 0;
+		out("pick cycle %d: route %lu: %s", cycle, i, flat);
+		if (bt == NULL && (strstr(d, "-tacl") || strstr(d, "-btaudio") || strstr(d, "BluetoothA2DP"))) {
+			bt = r;
+		}
+	}
+	if (bt == NULL) {
+		out("pick cycle %d: no Bluetooth A2DP route among them", cycle);
+		return;
+	}
+	const char *bd = cstr(MSG0(id, bt, "description"));
+	if (strstr(bd, "RouteCurrentlyPicked = 1") != NULL || strstr(bd, "RouteCurrentlyPicked\" = 1") != NULL) {
+		out("pick cycle %d: Bluetooth route already picked", cycle);
+		return;
+	}
+	id err = NULL;
+	signed char ok = MSG3(signed char, ctl, "setAttribute:forKey:error:", bt, *pickedkey, &err);
+	out("pick cycle %d: setAttribute PickedRoute -> %d (err %ld)", cycle, ok, errcode(err));
+}
+
 #define RATE 44100.0
 static double s_phase;
 
@@ -220,6 +286,7 @@ main(int argc, char **argv)
 {
 	int delay = argc > 1 ? atoi(argv[1]) : 90, period = argc > 2 ? atoi(argv[2]) : 30, dur = argc > 3 ? atoi(argv[3]) : 5;
 	int ring = argc > 4 ? atoi(argv[4]) : 1, tr = argc > 5 ? atoi(argv[5]) : 0, a2dp = argc > 6 ? atoi(argv[6]) : 1;
+	int pick = argc > 7 ? atoi(argv[7]) : 1;
 	void *objc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_NOW);
 	void *avf = dlopen("/System/Library/Frameworks/AVFAudio.framework/AVFAudio", RTLD_NOW);
 	void *atb = dlopen("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", RTLD_NOW);
@@ -268,6 +335,9 @@ main(int argc, char **argv)
 
 		err = NULL;
 		ok = MSG2(signed char, session, "setActive:error:", (signed char)1, &err);
+		if (pick == 1) {
+			pickbt(cycle);
+		}
 		route(session, rbuf, sizeof(rbuf));
 		out("cycle %d: ringer %llu, setActive YES -> %d (err %ld), route %s", cycle, (unsigned long long)rs, ok, errcode(err), rbuf);
 

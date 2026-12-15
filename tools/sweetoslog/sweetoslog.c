@@ -90,7 +90,7 @@ static volatile long s_dropped;
 static void
 out(const char *fmt, ...)
 {
-	char line[600];
+	char line[1600];
 	va_list ap;
 
 	va_start(ap, fmt);
@@ -123,7 +123,25 @@ out(const char *fmt, ...)
 
 	if (ulog_ok) {
 		line[n - 1] = 0;        /* the kernel adds the newline */
-		if (sysctlbyname("kern.sweetulog", NULL, NULL, line, (size_t)n) == 0) {
+		/* runs bt1/bt2 (2026-12-15): lines over ~300 bytes arrived cut and glued to the next one in the USB log (the inclusion
+		 * policy text of VirtualAudio was lost), so long messages go out in pieces of CHUNK bytes, each after the first marked "+| " */
+		enum { CHUNK = 200 };
+		if (n - 1 > CHUNK) {
+			char piece[CHUNK + 8];
+			int ok = 1;
+
+			for (int o = 0; o < n - 1 && ok; o += CHUNK) {
+				int len = n - 1 - o < CHUNK ? n - 1 - o : CHUNK;
+				int p = o ? snprintf(piece, sizeof(piece), "+| ") : 0;
+
+				memcpy(piece + p, line + o, (size_t)len);
+				piece[p + len] = 0;
+				ok = sysctlbyname("kern.sweetulog", NULL, NULL, piece, (size_t)(p + len + 1)) == 0;
+			}
+			if (ok) {
+				return;
+			}
+		} else if (sysctlbyname("kern.sweetulog", NULL, NULL, line, (size_t)n) == 0) {
 			return;
 		}
 		ulog_ok = 0;
@@ -289,7 +307,12 @@ attach(int32_t pid, const char *name)
 		    strstr(m, "RBSProcess") != NULL || strstr(m, "Received state update") != NULL ||
 		    /* run pa6 (-d): BT device property getters (388 lines) and AudioQueue property dumps were most of the debug burst */
 		    strstr(m, "Device_Bluetooth_Aspen.cpp:558") != NULL || strstr(m, "AQIONode.cpp:873") != NULL ||
-		    strstr(m, "AlternateVAD.cpp:1") != NULL || strstr(m, "AudioIssueDetectorManager") != NULL)) {
+		    strstr(m, "AlternateVAD.cpp:1") != NULL || strstr(m, "AudioIssueDetectorManager") != NULL ||
+		    /* run bt5 (2026-12-15): per-buffer AudioQueue lines and reporter dumps filled the kernel's 100 lines/s while a tone
+		     * played, and the pixtone lines were dropped with them */
+		    strstr(m, "AudioQueueObject.cpp:4940") != NULL || strstr(m, "AudioQueueObject.cpp:5893") != NULL ||
+		    strstr(m, "AudioQueueObject.cpp:5927") != NULL || strstr(m, "CAReportingClient") != NULL ||
+		    strstr(m, "CMSUtility_GetCurrentConsolidatedPlayingState") != NULL || strstr(m, "MediaSafetyNet") != NULL)) {
 			free(m);
 			return true;
 		}
@@ -314,11 +337,11 @@ attach(int32_t pid, const char *name)
 		s_prio = m != NULL && (strstr(m, "PixOSAudio") != NULL || strstr(m, "VirtualAudio_PlugIn") != NULL || strstr(m, "AQMEIO_HAL") != NULL ||
 		    strstr(m, "LoadPlugIns") != NULL || strstr(m, "PredictedRout") != NULL || strstr(m, "RoutingManager") != NULL ||
 		    strstr(m, "Port_Bluetooth") != NULL || strstr(m, "Device_Bluetooth") != NULL || strstr(m, "pixtone") != NULL ||
-		    strstr(m, "cmsSetIsActive") != NULL ||
+		    strstr(m, "cmsSetIsActive") != NULL || strstr(m, "inclusion policy") != NULL || strstr(m, "RouteUtilities") != NULL ||
 		    strstr(m, "activate") != NULL || strstr(m, "Activate") != NULL ||
 		    (strcmp(lab, "bluetoothd") == 0 && (strcasestr(m, "a2dp") != NULL || strcasestr(m, "avdtp") != NULL ||
 		    strcasestr(m, "start") != NULL || strcasestr(m, "suspend") != NULL)));
-		out("OSLOG %s[%d] %.400s", lab, pid, m ? m : "(no text)");
+		out("OSLOG %s[%d] %.1400s", lab, pid, m ? m : "(no text)");
 		s_prio = 0;
 		free(m);
 		return true;
