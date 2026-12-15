@@ -23,5 +23,6 @@ tools/mesa-csf/sweetcomputetest
 tools/mesa-csf/libsweetgl.dylib
 # built by tools/sweetoslog/build.sh (signed iOS binary, never committed)
 tools/sweetoslog/sweetoslog
+tools/pixbright/pixbright
 tools/pixosaudio/out/
 tools/pixtone/pixtone

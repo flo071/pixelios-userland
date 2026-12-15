@@ -319,6 +319,15 @@ attach(int32_t pid, const char *name)
 			free(m);
 			return true;
 		}
+		/* backboardd is chatty; for the brightness bring-up (run bl4, 2026-12-15) keep only CoreBrightness-related lines */
+		if (m != NULL && strcmp(lab, "backboardd") == 0 && strcasestr(m, "bright") == NULL && strcasestr(m, "nits") == NULL &&
+		    strcasestr(m, "slider") == NULL && strcasestr(m, "backlight") == NULL && strcasestr(m, "lux") == NULL &&
+		    strcasestr(m, "curve") == NULL && strcasestr(m, "aab") == NULL && strcasestr(m, "ramp") == NULL &&
+		    strcasestr(m, "edr") == NULL && strcasestr(m, "dimm") == NULL && strstr(m, "ALS") == NULL &&
+		    strstr(m, "CB") == NULL && strcasestr(m, "display") == NULL) {
+			free(m);
+			return true;
+		}
 		/* bluetoothd is chatty (862 of 1489 lines in run oslog5): keep only its audio lines */
 		if (m != NULL && strcmp(lab, "bluetoothd") == 0 && strcasestr(m, "a2dp") == NULL && strcasestr(m, "avdtp") == NULL &&
 		    strcasestr(m, "audio") == NULL && strcasestr(m, "codec") == NULL && strcasestr(m, "stream") == NULL &&
