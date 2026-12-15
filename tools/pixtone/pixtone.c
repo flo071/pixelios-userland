@@ -35,7 +35,7 @@
  * AVSystemController (private, MediaExperience/Celestial) for pickableRoutesForCategory:"Audio/Video" andMode:"Default", logs every
  * route, and sets the first one whose description names a Bluetooth A2DP port ("-tacl", "-btaudio" or "BluetoothA2DP") as
  * AVSystemController_PickedRouteAttribute, once per cycle while it is not picked yet.
- * Usage: pixtone [DELAY [PERIOD [DUR [RING [TRACE [A2DP [PICK]]]]]]]   (defaults 90 30 5 1 0 1 1)
+ * Usage: pixtone [DELAY [PERIOD [DUR [RING [TRACE [A2DP [PICK [IOBUF_MS]]]]]]]]   (defaults 90 30 5 1 0 1 1)
  */
 #include <dlfcn.h>
 #include <notify.h>
@@ -287,6 +287,7 @@ main(int argc, char **argv)
 	int delay = argc > 1 ? atoi(argv[1]) : 90, period = argc > 2 ? atoi(argv[2]) : 30, dur = argc > 3 ? atoi(argv[3]) : 5;
 	int ring = argc > 4 ? atoi(argv[4]) : 1, tr = argc > 5 ? atoi(argv[5]) : 0, a2dp = argc > 6 ? atoi(argv[6]) : 1;
 	int pick = argc > 7 ? atoi(argv[7]) : 1;
+	int iobuf_ms = argc > 8 ? atoi(argv[8]) : 0;    /* preferred IO buffer duration in ms (0: leave the default) */
 	void *objc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_NOW);
 	void *avf = dlopen("/System/Library/Frameworks/AVFAudio.framework/AVFAudio", RTLD_NOW);
 	void *atb = dlopen("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", RTLD_NOW);
@@ -324,6 +325,13 @@ main(int argc, char **argv)
 	int ok = MSG2(signed char, session, "setCategory:error:", *cat, &err);
 
 	out("session %p setCategory Playback -> %d (err %ld)", session, ok, errcode(err));
+	if (iobuf_ms > 0) {
+		/* bluetoothd's AudioSkywalkReadLoop takes one slot per kevent wake-up; with the default IO cycle (~85 ms, run bt9
+		 * "overwait 84 ms") mediaserverd writes several packets per wake-up and its skywalk ring fills */
+		err = NULL;
+		ok = MSG2(signed char, session, "setPreferredIOBufferDuration:error:", (double)iobuf_ms / 1000.0, &err);
+		out("setPreferredIOBufferDuration %d ms -> %d (err %ld)", iobuf_ms, ok, errcode(err));
+	}
 
 	AudioStreamBasicDescription f = { .mSampleRate = RATE, .mFormatID = kAudioFormatLinearPCM,
 		.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked, .mBytesPerPacket = 8, .mFramesPerPacket = 1,
@@ -339,7 +347,8 @@ main(int argc, char **argv)
 			pickbt(cycle);
 		}
 		route(session, rbuf, sizeof(rbuf));
-		out("cycle %d: ringer %llu, setActive YES -> %d (err %ld), route %s", cycle, (unsigned long long)rs, ok, errcode(err), rbuf);
+		out("cycle %d: ringer %llu, setActive YES -> %d (err %ld), route %s, io %.1f ms at %.0f Hz", cycle, (unsigned long long)rs, ok,
+		    errcode(err), rbuf, MSG0(double, session, "IOBufferDuration") * 1000.0, MSG0(double, session, "sampleRate"));
 
 		AudioQueueRef q = NULL;
 		OSStatus st = p_new(&f, fill, NULL, NULL, NULL, 0, &q);
