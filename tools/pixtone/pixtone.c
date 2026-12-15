@@ -35,7 +35,7 @@
  * AVSystemController (private, MediaExperience/Celestial) for pickableRoutesForCategory:"Audio/Video" andMode:"Default", logs every
  * route, and sets the first one whose description names a Bluetooth A2DP port ("-tacl", "-btaudio" or "BluetoothA2DP") as
  * AVSystemController_PickedRouteAttribute, once per cycle while it is not picked yet.
- * Usage: pixtone [DELAY [PERIOD [DUR [RING [TRACE [A2DP [PICK [IOBUF_MS]]]]]]]]   (defaults 90 30 5 1 0 1 1)
+ * Usage: pixtone [DELAY [PERIOD [DUR [RING [TRACE [A2DP [PICK [IOBUF_MS [COUNT]]]]]]]]]   (defaults 90 30 5 1 0 1 1 0 0; COUNT 0 = forever)
  */
 #include <dlfcn.h>
 #include <notify.h>
@@ -288,6 +288,7 @@ main(int argc, char **argv)
 	int ring = argc > 4 ? atoi(argv[4]) : 1, tr = argc > 5 ? atoi(argv[5]) : 0, a2dp = argc > 6 ? atoi(argv[6]) : 1;
 	int pick = argc > 7 ? atoi(argv[7]) : 1;
 	int iobuf_ms = argc > 8 ? atoi(argv[8]) : 0;    /* preferred IO buffer duration in ms (0: leave the default) */
+	int count = argc > 9 ? atoi(argv[9]) : 0;       /* number of cycles, then exit (0: forever) */
 	void *objc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_NOW);
 	void *avf = dlopen("/System/Library/Frameworks/AVFAudio.framework/AVFAudio", RTLD_NOW);
 	void *atb = dlopen("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", RTLD_NOW);
@@ -336,7 +337,7 @@ main(int argc, char **argv)
 	AudioStreamBasicDescription f = { .mSampleRate = RATE, .mFormatID = kAudioFormatLinearPCM,
 		.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked, .mBytesPerPacket = 8, .mFramesPerPacket = 1,
 		.mBytesPerFrame = 8, .mChannelsPerFrame = 2, .mBitsPerChannel = 32 };
-	for (int cycle = 1;; cycle++) {
+	for (int cycle = 1; count == 0 || cycle <= count; cycle++) {
 		char rbuf[200];
 
 		uint64_t rs = ringer(ring);
@@ -383,4 +384,6 @@ main(int argc, char **argv)
 		out("cycle %d: setActive NO -> %d (err %ld)", cycle, ok, errcode(err));
 		sleep((unsigned)(period > dur ? period - dur : 1));
 	}
+	out("done after %d cycles", count);
+	return 0;
 }
