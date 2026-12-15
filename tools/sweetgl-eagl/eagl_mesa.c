@@ -1425,6 +1425,18 @@ int sweet_mesa_panel_twin(void)
    }
    if (e->w == pt_lw && e->h == pt_lh)
       (void)pt_twin(e);   /* a full-screen display surface gets its twin (created and registered once) */
+   /*
+    * 2026-12-15 (kernel runs bl1-bl9, brightness work): at start backboardd drew into a SpringBoard full-screen surface (53) after
+    * attaching its own display surfaces 2 and 4, so the first twin went to 53, the kernel refused it (patch 0443) and 2/4 never got
+    * a twin, because CA attaches its display surfaces only in the first frames: the panel showed the CPU-scaled image (blurry) and
+    * the tear-free twin copy never ran. After a refusal, every other display candidate of the logical size is tried once.
+    */
+   if (e->rt == 2)
+      for (int i = 0; i < CACHE_N; i++)
+         if (&cache[i] != e && cache[i].res && is_display_ent(&cache[i]) && cache[i].w == pt_lw && cache[i].h == pt_lh) {
+            fprintf(stderr, "sweetgl: panel twin: surface %u refused, trying display candidate %u\n", e->id, cache[i].id);
+            (void)pt_twin(&cache[i]);
+         }
    return pt_refresh();
 }
 
