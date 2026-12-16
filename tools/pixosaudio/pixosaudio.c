@@ -60,7 +60,36 @@ static AudioServerPlugInHostRef pa_host;
 static pthread_mutex_t pa_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint32_t pa_refs = 1;
 static uint32_t pa_io_clients;
-static uint64_t pa_anchor, pa_period_ticks, pa_ts_count;
+static uint64_t pa_anchor, pa_period_ticks, pa_ts_count, pa_ts_host;
+/*
+ * Clock servo. The HAL clock (zero time stamps) ran on mach time at exactly 48 kHz, the speaker plays at the AoC's rate; runs aud3
+ * measured the AoC about -300 ppm against mach time (feeder-timed read position, 10-26 s windows, about +-150 ppm). Any difference
+ * fills or drains the FIFO. The feeder averages the frames buffered on our side (FIFO + AoC ring) over windows of ~0.34 s; after two
+ * windows that level is the session's reference, and a PI controller stretches (positive) or shrinks the zero-time-stamp period so
+ * the level stays there. The integral term (the learned rate offset) is kept across IO sessions. Units: parts per billion.
+ */
+static _Atomic int64_t pa_corr_ppb;
+/* start value 0: the AoC's rate against mach time differs between boots (witness: -363 ppm over 242 s in run aud4, -375/-192 ppm
+ * in aud5, -44/+36 ppm in aud6; cause unknown), so a fixed learned value was wrong in aud6 and the level sank ~10 frames/s */
+static int64_t pa_corr_i;
+static double pa_lvl_sum, pa_lvl_ref;
+static uint32_t pa_lvl_n, pa_lvl_windows;
+/*
+ * Gentle gains (run aud5): with Kp 1000 ppb/frame the correction jumped by up to +-100 ppm per window, and every jump made the
+ * client side resync (a slip of ~30 samples, heard as a click: 18 slips in 60 s with the servo, 3 without). Now the correction moves
+ * by at most PA_STEP_PPB per window; the level is smoothed (EWMA) before it is used.
+ */
+#define PA_KP_PPB   300       /* per frame of level error (aud6: 100 was underdamped and slow) */
+#define PA_KI_PPB   1         /* per frame of level error, per window */
+#define PA_STEP_PPB 2000      /* largest change of the correction per window (2 ppm) */
+#define PA_PREFILL  2048      /* frames of silence queued at start: the AoC takes 1024-frame periods, keep two in reserve */
+#define PA_CORR_MAX 3000000   /* +-3000 ppm */
+/* session count; pa_servo_on was an A/B switch in run aud5 (odd sessions without servo), now always 1 */
+static uint32_t pa_spk_sessions;
+static int pa_servo_on;
+/* HAL continuity witness: output sample time of the previous WriteMix + its frame count; jumps are counted and the first logged */
+static Float64 pa_next_st;
+static uint32_t pa_st_jumps, pa_st_logged, pa_io_n_last;
 static Float32 pa_volume = 0.7f;
 static uint64_t pa_frames_written;
 
@@ -73,6 +102,8 @@ static uint64_t pa_spk_taken, pa_spk_dropped, pa_spk_played, pa_spk_queued;
 /* timing witness: (host time, AoC read position) at start and at every change of the read position */
 static uint64_t pa_spk_h0, pa_spk_p0, pa_spk_hlast, pa_spk_plast;
 static uint32_t pa_spk_steps_logged;
+#define PA_FIFO_FR  48000u
+static int16_t pa_fifo[PA_FIFO_FR * PA_CH];
 static pthread_mutex_t pa_feed_lock;
 static _Atomic uint64_t pa_fifo_w, pa_fifo_r;
 static uint64_t pa_fifo_drop, pa_fifo_max, pa_feed_low, pa_feed_loops;
@@ -105,8 +136,23 @@ pa_spk_start(void)
 	uint32_t cnt = 1;
 	kern_return_t kr = IOConnectCallScalarMethod(pa_spk_conn, 0, NULL, 0, out, &cnt);
 	pthread_mutex_lock(&pa_feed_lock);
-	atomic_store(&pa_fifo_r, atomic_load(&pa_fifo_w));
+	{
+		uint64_t w0 = atomic_load(&pa_fifo_w);
+		for (uint32_t f = 0; f < PA_PREFILL; f++) {
+			uint32_t at = (uint32_t)((w0 + f) % PA_FIFO_FR);
+			pa_fifo[at * PA_CH] = pa_fifo[at * PA_CH + 1] = 0;
+		}
+		atomic_store(&pa_fifo_r, w0);
+		atomic_store(&pa_fifo_w, w0 + PA_PREFILL);
+	}
 	pa_fifo_drop = pa_fifo_max = pa_feed_low = pa_feed_loops = 0;
+	pa_lvl_sum = 0;
+	pa_lvl_n = pa_lvl_windows = 0;
+	pa_spk_sessions++;
+	pa_servo_on = 1;
+	atomic_store(&pa_corr_ppb, pa_servo_on ? pa_corr_i : 0);      /* new session: keep the learned rate, drop the level term */
+	pa_next_st = -1;
+	pa_st_jumps = pa_st_logged = 0;
 	pa_spk_h0 = 0;
 	pa_spk_steps_logged = 0;
 	pa_spk_on = kr == KERN_SUCCESS;
@@ -129,6 +175,8 @@ pa_spk_stop(void)
 	pthread_mutex_unlock(&pa_feed_lock);
 	if (pa_spk_conn != 0 && was_on) {
 		uint32_t cnt = 0;
+		pa_log("speaker: session %u servo %s: %u HAL output-time jumps, IO cycle %u frames", pa_spk_sessions, pa_servo_on ? "on" : "off",
+		    pa_st_jumps, pa_io_n_last);
 		pa_log("speaker: fifo: max fill %llu frames, %llu frames dropped, %llu of %llu feeder passes found the AoC ring low",
 		    (unsigned long long)pa_fifo_max, (unsigned long long)pa_fifo_drop, (unsigned long long)pa_feed_low,
 		    (unsigned long long)pa_feed_loops);
@@ -154,7 +202,6 @@ pa_spk_stop(void)
  * converts into this FIFO (1 s); a feeder thread tops the AoC ring up every PA_FEED_US.
  * Single producer (HAL IO thread), single consumer (feeder); positions are monotonic frame counts.
  */
-#define PA_FIFO_FR  48000u
 #define PA_FEED_US  4000u
 static int16_t pa_fifo[PA_FIFO_FR * PA_CH];
 static pthread_mutex_t pa_feed_lock = PTHREAD_MUTEX_INITIALIZER;   /* held by the feeder while it talks to the kernel */
@@ -190,6 +237,45 @@ pa_spk_push(const int16_t *p, uint32_t n)
 	pa_spk_played = out[1];
 	pa_spk_queued = out[2];
 	return (int)(out[0] / (PA_CH * sizeof(int16_t)));
+}
+
+/* feeder thread, every pass: lvl = frames buffered on our side */
+static void
+pa_servo(double lvl)
+{
+	pa_lvl_sum += lvl;
+	if (++pa_lvl_n < 85) {          /* 85 passes of 4 ms: one window covers several 4096-frame IO cycles */
+		return;
+	}
+	double avg = pa_lvl_sum / pa_lvl_n;
+	pa_lvl_sum = 0;
+	pa_lvl_n = 0;
+	pa_lvl_windows++;
+	static double ew;
+	ew = pa_lvl_windows <= 1 ? avg : ew + 0.2 * (avg - ew);
+	avg = ew;
+	if (!pa_servo_on) {
+		if (pa_lvl_windows % 30 == 3) {
+			pa_log("speaker: clock (servo off this session): level %.0f frames", avg);
+		}
+		return;
+	}
+	if (pa_lvl_windows <= 2) {
+		pa_lvl_ref = avg;       /* the level after the session settled is the reference */
+		return;
+	}
+	double err = avg - pa_lvl_ref;  /* > 0: the HAL delivers faster than the AoC plays: stretch the period */
+	pa_corr_i += (int64_t)(PA_KI_PPB * err);
+	pa_corr_i = pa_corr_i > PA_CORR_MAX ? PA_CORR_MAX : pa_corr_i < -PA_CORR_MAX ? -PA_CORR_MAX : pa_corr_i;
+	int64_t c = pa_corr_i + (int64_t)(PA_KP_PPB * err);
+	int64_t prev = atomic_load(&pa_corr_ppb);
+	c = c > prev + PA_STEP_PPB ? prev + PA_STEP_PPB : c < prev - PA_STEP_PPB ? prev - PA_STEP_PPB : c;
+	c = c > PA_CORR_MAX ? PA_CORR_MAX : c < -PA_CORR_MAX ? -PA_CORR_MAX : c;
+	atomic_store(&pa_corr_ppb, c);
+	if (pa_lvl_windows % 30 == 3) {
+		pa_log("speaker: clock: level %.0f frames (ref %.0f), correction %+.1f ppm (integral %+.1f ppm)", avg, pa_lvl_ref,
+		    (double)c / 1000.0, (double)pa_corr_i / 1000.0);
+	}
 }
 
 static void *
@@ -233,6 +319,9 @@ pa_feeder(void *arg)
 			}
 			if (low && pa_spk_on && pa_spk_queued < 2048) {
 				pa_feed_low++;          /* fifo ran dry with less than 512 frames (10.7 ms) left in the AoC ring */
+			}
+			if (pa_spk_on) {
+				pa_servo((double)(atomic_load(&pa_fifo_w) - atomic_load(&pa_fifo_r)) + (double)pa_spk_queued / 4.0);
 			}
 		}
 		pthread_mutex_unlock(&pa_feed_lock);
@@ -630,6 +719,7 @@ pa_StartIO(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client)
 	pthread_mutex_lock(&pa_lock);
 	if (pa_io_clients++ == 0) {
 		pa_anchor = mach_absolute_time();
+		pa_ts_host = pa_anchor;
 		pa_ts_count = 0;
 	}
 	int first = dev == kObjDevice && pa_spk_clients++ == 0;
@@ -668,11 +758,14 @@ pa_GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 clie
 	uint64_t now = mach_absolute_time();
 
 	pthread_mutex_lock(&pa_lock);
-	while (pa_anchor + (pa_ts_count + 1) * pa_period_ticks <= now) {
+	int64_t c = atomic_load(&pa_corr_ppb);
+	uint64_t per = (uint64_t)((double)pa_period_ticks * (1.0 + (double)c * 1e-9));
+	while (pa_ts_host + per <= now) {
+		pa_ts_host += per;
 		pa_ts_count++;
 	}
 	*st = (Float64)(pa_ts_count * PA_ZTS);
-	*ht = pa_anchor + pa_ts_count * pa_period_ticks;
+	*ht = pa_ts_host;
 	*seed = 1;
 	pthread_mutex_unlock(&pa_lock);
 	return 0;
@@ -703,6 +796,18 @@ pa_DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev, AudioObjectID 
 		}
 		pa_frames_written += n;
 		if (dev == kObjDevice && main != NULL) {
+			if (ci != NULL && pa_spk_on) {
+				Float64 ost = ci->mOutputTime.mSampleTime;
+				if (pa_next_st >= 0 && (ost != pa_next_st || n != pa_io_n_last)) {
+					pa_st_jumps++;
+					if (pa_st_logged++ < 20) {
+						pa_log("speaker: HAL output time %.0f, expected %.0f (%+.0f frames), cycle %u frames (last %u), servo %s",
+						    ost, pa_next_st, ost - pa_next_st, n, pa_io_n_last, pa_servo_on ? "on" : "off");
+					}
+				}
+				pa_next_st = ost + n;
+				pa_io_n_last = n;
+			}
 			pa_spk_write((const Float32 *)main, n);
 		}
 	}
