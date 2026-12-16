@@ -1215,13 +1215,18 @@ void sweet_mesa_note_draw(void)
 #define PT_MAX 4
 /* src: our own reference to the display surface's resource (run e4f: the import cache (32 entries, LRU) evicted the display surfaces once
  * CA had imported enough textures; the refresh looked them up there, found nothing and stopped after 57 blits: the panel froze) */
-static struct { uint32_t disp, sw, sh, idle, defer; uint64_t wmark; IOSurfaceRef surf; struct pipe_resource *res, *src; } pt[PT_MAX];   /* idle: flushes since its last blit; defer: blit at the next flush */
+/* used: pt_seq when the pair was last asked for or last drawn (eviction picks the smallest); quiet: flushes since CA last wrote the source */
+static struct { uint32_t disp, sw, sh, idle, defer, quiet; uint64_t wmark, used; IOSurfaceRef surf; struct pipe_resource *res, *src; } pt[PT_MAX];   /* idle: flushes since its last blit; defer: blit at the next flush */
+static uint64_t pt_seq;
+/* a twin whose source CA has not written for this many flushes is up to date already (its last blit followed the last write): the
+ * periodic refresh skips it, so stale pairs of surfaces CA no longer presents cost no GPU time */
+#define PT_QUIET_MAX 120
 /* cheetah build only (tools/mesa-csf/pan_writer_probe.c): 1 = the context has an unsubmitted write to the BO behind res, 0 = none, -1 = unknown */
 extern int sweet_pan_bo_written(struct pipe_context *pipe, struct pipe_resource *res) __attribute__((weak));
 /* cheetah build only (sweet_drm_csf.c): GPU writes submitted to an imported surface so far */
 extern uint64_t sweet_drm_csf_surface_wmark(uint32_t id) __attribute__((weak));
 static int pt_state;   /* 0 not set up, 1 on, -1 off */
-static uint32_t pt_conn, pt_sw, pt_sh, pt_lw, pt_lh, pt_next_evict;
+static uint32_t pt_conn, pt_sw, pt_sh, pt_lw, pt_lh;
 /* direct mode (SWEETGL_PANELTWIN=2, stage e5): the "twin" is the panel surface itself (kernel 0427 selector 120 out[8]; SweetMaliCSF maps it
  * without cache operations): the GPU scales CA's frame straight into the panel memory and the kernel copies nothing */
 static int pt_direct;
@@ -1300,13 +1305,24 @@ static struct pipe_resource *pt_twin(const struct cent *de)
    uint32_t disp = de->id;
    int slot = -1;
    for (int i = 0; i < PT_MAX; i++) {
-      if (pt[i].res && pt[i].disp == disp)
+      if (pt[i].res && pt[i].disp == disp) {
+         pt[i].used = ++pt_seq;
          return pt[i].res;
+      }
       if (!pt[i].res && slot < 0)
          slot = i;
    }
-   if (slot < 0) {   /* full (CA re-created its display surfaces): drop the oldest pair, kernel first */
-      slot = (int)(pt_next_evict++ % PT_MAX);
+   if (slot < 0) {
+      /*
+       * Full (CA re-created its display surfaces): drop the least recently used pair, kernel first. Round-robin eviction (until 2026-12-16)
+       * dropped the pair of the surface on the panel after Safari video playback had cycled extra display surfaces through the slots;
+       * the kernel then fell back to its CPU scaling copy (user: whole screen blurry, more tearing, sharp again much later).
+       */
+      slot = 0;
+      for (int i = 1; i < PT_MAX; i++) {
+         if (pt[i].used < pt[slot].used)
+            slot = i;
+      }
       uint64_t in[2] = { pt[slot].disp, 0 };
       (void)pt_call(pt_conn, 121, in, 2, NULL, 0, NULL, NULL, NULL, NULL);
       pipe_resource_reference(&pt[slot].res, NULL);
@@ -1329,6 +1345,7 @@ static struct pipe_resource *pt_twin(const struct cent *de)
       pt[slot].sw = de->w;
       pt[slot].sh = de->h;
       pipe_resource_reference(&pt[slot].src, de->res);
+      pt[slot].used = ++pt_seq;
       fprintf(stderr, "sweetgl: panel twin: display surface %u -> panel %u (direct)\n", disp, pt_panel_id);
       return pt[slot].res;
    }
@@ -1377,6 +1394,7 @@ static struct pipe_resource *pt_twin(const struct cent *de)
    pt[slot].sw = de->w;
    pt[slot].sh = de->h;
    pipe_resource_reference(&pt[slot].src, de->res);
+   pt[slot].used = ++pt_seq;
    fprintf(stderr, "sweetgl: panel twin: display surface %u -> twin %u (%ux%u bpr %u)\n", disp, ss.id, pt_sw, pt_sh, ss.bytes_per_row);
    return res;
 }
@@ -1478,6 +1496,14 @@ static int pt_refresh(void)
             pt[j].wmark = m;
             w = 1;
          }
+      }
+      if (w == 1) {
+         pt[j].quiet = 0;
+         pt[j].used = ++pt_seq;
+      } else if (pt[j].quiet < PT_QUIET_MAX) {
+         pt[j].quiet++;
+      } else if (!pt_always && !pt[j].defer && w == 0) {
+         continue;   /* not written for PT_QUIET_MAX flushes: its twin already holds the last frame */
       }
       if (pt_defer) {
          if (!pt[j].defer) {
