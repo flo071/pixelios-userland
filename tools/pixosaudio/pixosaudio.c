@@ -12,10 +12,15 @@
  * source of the alternate VAD 'vhaw' ("VirtualAudioDevice_Hawking"). VirtualAudio marks vhaw Mandatory and its only abstract route
  * is [ phki / pap ], so every playback route, Bluetooth A2DP included, failed its alternate-route recursion and fell back to
  * Null_Device (run bt7, 2026-12-15, RoutingManager.cpp:4383/4425/4446; factory compare at 0x220be4 against CFSTR("Hawking")).
+ * Speaker IO (2026-12-16): the "Speaker" device's mix goes to the kernel service SweetAoCAudio (xnu patch 0514, boot-arg
+ * sweetaocaudio=1), which writes it as s16 stereo 48 kHz into the AoC's audio_playback1 ring; the AoC drives the CS35L41 amps.
+ * StartIO opens the user client and starts the speaker, WriteMix converts float32 * volume to s16 and hands it over in chunks of
+ * at most 1024 frames, the last StopIO stops it. Without the service (older kernel, AoC not up) the IO is discarded as before.
  * Written from the public AudioServerPlugIn.h API (macOS SDK); no Apple sample code. Logs with CFLog ("PixOSAudio: ...") into mediaserverd's unified log.
  */
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
 #include <mach/mach_time.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -55,6 +60,90 @@ static uint32_t pa_io_clients;
 static uint64_t pa_anchor, pa_period_ticks, pa_ts_count;
 static Float32 pa_volume = 0.7f;
 static uint64_t pa_frames_written;
+
+/* ---- speaker: kernel service SweetAoCAudio (xnu patch 0514) ---- */
+static io_connect_t pa_spk_conn;
+static int pa_spk_on;           /* speaker started for the current IO session */
+static uint32_t pa_spk_clients;  /* IO clients of the Speaker device only (Hawking has its own) */
+static uint32_t pa_spk_fail_log, pa_spk_short_log;
+static uint64_t pa_spk_taken, pa_spk_dropped, pa_spk_played, pa_spk_queued;
+
+static void
+pa_spk_start(void)
+{
+	if (pa_spk_conn == 0) {
+		io_service_t sv = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching("SweetAoCAudio"));
+		if (sv == 0) {
+			if (pa_spk_fail_log++ < 5) {
+				pa_log("speaker: no SweetAoCAudio service (kernel without patch 0514 or sweetaocaudio=0): IO is discarded");
+			}
+			return;
+		}
+		kern_return_t kr = IOServiceOpen(sv, mach_task_self(), 0, &pa_spk_conn);
+		IOObjectRelease(sv);
+		if (kr != KERN_SUCCESS) {
+			pa_spk_conn = 0;
+			if (pa_spk_fail_log++ < 5) {
+				pa_log("speaker: IOServiceOpen failed 0x%x", kr);
+			}
+			return;
+		}
+	}
+	uint64_t out[1] = { 0 };
+	uint32_t cnt = 1;
+	kern_return_t kr = IOConnectCallScalarMethod(pa_spk_conn, 0, NULL, 0, out, &cnt);
+	pa_spk_on = kr == KERN_SUCCESS;
+	pa_log("speaker: start %s (0x%x), ring %llu bytes", pa_spk_on ? "ok" : "FAILED", kr, (unsigned long long)out[0]);
+}
+
+static void
+pa_spk_stop(void)
+{
+	if (pa_spk_conn != 0 && pa_spk_on) {
+		uint32_t cnt = 0;
+		IOConnectCallScalarMethod(pa_spk_conn, 2, NULL, 0, NULL, &cnt);
+		pa_log("speaker: stop (taken %llu bytes, dropped %llu, AoC played %llu, queued %llu)", (unsigned long long)pa_spk_taken,
+		    (unsigned long long)pa_spk_dropped, (unsigned long long)pa_spk_played, (unsigned long long)pa_spk_queued);
+	}
+	pa_spk_on = 0;
+}
+
+/* n frames of float32 stereo -> s16 stereo, scaled by the master volume (linear: the control reports 20*log10(scalar) dB) */
+static void
+pa_spk_write(const Float32 *src, UInt32 n)
+{
+	int16_t buf[1024 * PA_CH];
+	Float32 g = pa_volume;
+
+	while (n > 0 && pa_spk_on) {
+		UInt32 k = n > 1024 ? 1024 : n;
+		for (UInt32 i = 0; i < k * PA_CH; i++) {
+			Float32 v = src[i] * g;
+			v = v > 1.0f ? 1.0f : v < -1.0f ? -1.0f : v;
+			buf[i] = (int16_t)(v * 32767.0f);
+		}
+		uint64_t out[3] = { 0 };
+		uint32_t cnt = 3;
+		size_t bytes = (size_t)k * PA_CH * sizeof(int16_t);
+		kern_return_t kr = IOConnectCallMethod(pa_spk_conn, 1, NULL, 0, buf, bytes, out, &cnt, NULL, NULL);
+		if (kr != KERN_SUCCESS) {
+			if (pa_spk_fail_log++ < 5) {
+				pa_log("speaker: write failed 0x%x, IO discarded from now on", kr);
+			}
+			pa_spk_on = 0;
+			return;
+		}
+		pa_spk_taken += out[0];
+		pa_spk_dropped += bytes - out[0];
+		pa_spk_played = out[1];
+		pa_spk_queued = out[2];
+		if (out[0] < bytes && pa_spk_short_log++ < 10) {
+			pa_log("speaker: ring full, %llu of %zu bytes taken (queued %llu)", (unsigned long long)out[0], bytes, (unsigned long long)out[2]);
+		}
+		src += k * PA_CH;
+		n -= k;
+	}
+}
 
 static AudioStreamBasicDescription
 pa_format(void)
@@ -413,7 +502,11 @@ pa_StartIO(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client)
 		pa_anchor = mach_absolute_time();
 		pa_ts_count = 0;
 	}
+	int first = dev == kObjDevice && pa_spk_clients++ == 0;
 	pthread_mutex_unlock(&pa_lock);
+	if (first) {
+		pa_spk_start();
+	}
 	pa_log("StartIO client %u (running %u)", client, pa_io_clients);
 	return 0;
 }
@@ -423,10 +516,17 @@ pa_StopIO(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client)
 {
 	(void)d; (void)dev;
 	pthread_mutex_lock(&pa_lock);
+	int last = 0;
 	if (pa_io_clients > 0) {
 		pa_io_clients--;
 	}
+	if (dev == kObjDevice && pa_spk_clients > 0) {
+		last = --pa_spk_clients == 0;
+	}
 	pthread_mutex_unlock(&pa_lock);
+	if (last) {
+		pa_spk_stop();
+	}
 	pa_log("StopIO client %u (running %u, frames written so far %llu)", client, pa_io_clients, pa_frames_written);
 	return 0;
 }
@@ -469,9 +569,12 @@ pa_DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev, AudioObjectID 
 	}
 	if (op == kAudioServerPlugInIOOperationWriteMix) {
 		if (pa_frames_written == 0) {
-			pa_log("first WriteMix (%u frames): audio reaches the device (discarded for now)", n);
+			pa_log("first WriteMix (%u frames): audio reaches the device (speaker %s)", n, pa_spk_on ? "on" : "off, discarded");
 		}
 		pa_frames_written += n;
+		if (dev == kObjDevice && main != NULL) {
+			pa_spk_write((const Float32 *)main, n);
+		}
 	}
 	return 0;
 }
