@@ -21,7 +21,10 @@
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach/thread_policy.h>
+#include <unistd.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <pthread.h>
@@ -67,6 +70,15 @@ static int pa_spk_on;           /* speaker started for the current IO session */
 static uint32_t pa_spk_clients;  /* IO clients of the Speaker device only (Hawking has its own) */
 static uint32_t pa_spk_fail_log, pa_spk_short_log;
 static uint64_t pa_spk_taken, pa_spk_dropped, pa_spk_played, pa_spk_queued;
+/* timing witness: (host time, AoC read position) at start and at every change of the read position */
+static uint64_t pa_spk_h0, pa_spk_p0, pa_spk_hlast, pa_spk_plast;
+static uint32_t pa_spk_steps_logged;
+static pthread_mutex_t pa_feed_lock;
+static _Atomic uint64_t pa_fifo_w, pa_fifo_r;
+static uint64_t pa_fifo_drop, pa_fifo_max, pa_feed_low, pa_feed_loops;
+static pthread_t pa_feed_thread;
+static int pa_feed_started;
+static void *pa_feeder(void *arg);
 
 static void
 pa_spk_start(void)
@@ -92,56 +104,174 @@ pa_spk_start(void)
 	uint64_t out[1] = { 0 };
 	uint32_t cnt = 1;
 	kern_return_t kr = IOConnectCallScalarMethod(pa_spk_conn, 0, NULL, 0, out, &cnt);
+	pthread_mutex_lock(&pa_feed_lock);
+	atomic_store(&pa_fifo_r, atomic_load(&pa_fifo_w));
+	pa_fifo_drop = pa_fifo_max = pa_feed_low = pa_feed_loops = 0;
+	pa_spk_h0 = 0;
+	pa_spk_steps_logged = 0;
 	pa_spk_on = kr == KERN_SUCCESS;
+	pthread_mutex_unlock(&pa_feed_lock);
+	if (pa_spk_on && !pa_feed_started) {
+		pa_feed_started = pthread_create(&pa_feed_thread, NULL, pa_feeder, NULL) == 0;
+		if (!pa_feed_started) {
+			pa_log("speaker: feeder thread not created");
+		}
+	}
 	pa_log("speaker: start %s (0x%x), ring %llu bytes", pa_spk_on ? "ok" : "FAILED", kr, (unsigned long long)out[0]);
 }
 
 static void
 pa_spk_stop(void)
 {
-	if (pa_spk_conn != 0 && pa_spk_on) {
+	pthread_mutex_lock(&pa_feed_lock);     /* the feeder is outside the kernel from here on */
+	int was_on = pa_spk_on;
+	pa_spk_on = 0;
+	pthread_mutex_unlock(&pa_feed_lock);
+	if (pa_spk_conn != 0 && was_on) {
 		uint32_t cnt = 0;
+		pa_log("speaker: fifo: max fill %llu frames, %llu frames dropped, %llu of %llu feeder passes found the AoC ring low",
+		    (unsigned long long)pa_fifo_max, (unsigned long long)pa_fifo_drop, (unsigned long long)pa_feed_low,
+		    (unsigned long long)pa_feed_loops);
 		IOConnectCallScalarMethod(pa_spk_conn, 2, NULL, 0, NULL, &cnt);
 		pa_log("speaker: stop (taken %llu bytes, dropped %llu, AoC played %llu, queued %llu)", (unsigned long long)pa_spk_taken,
 		    (unsigned long long)pa_spk_dropped, (unsigned long long)pa_spk_played, (unsigned long long)pa_spk_queued);
+		if (pa_spk_h0 != 0 && pa_spk_hlast > pa_spk_h0) {
+			mach_timebase_info_data_t tb;
+			mach_timebase_info(&tb);
+			double ns = (double)(pa_spk_hlast - pa_spk_h0) * tb.numer / tb.denom;
+			double fr = (double)(pa_spk_plast - pa_spk_p0) / 4.0;     /* s16 stereo: 4 bytes per frame */
+			pa_log("speaker: timing: %.0f frames in %.3f s between first and last read-position change = %.2f Hz (%+.0f ppm vs 48000)",
+			    fr, ns / 1e9, fr / (ns / 1e9), (fr / (ns / 1e9) / PA_RATE - 1.0) * 1e6);
+		}
 	}
 	pa_spk_on = 0;
 }
 
-/* n frames of float32 stereo -> s16 stereo, scaled by the master volume (linear: the control reports 20*log10(scalar) dB) */
+/*
+ * Software FIFO between the HAL and the AoC ring. Media playback (Safari) renders IO cycles of up to 4096 frames (16 KiB), more
+ * than the AoC ring takes (16 KiB ring, writes limited to 3/4 of it): writing a cycle straight into the ring dropped up to a
+ * quarter of every cycle (listening run aud2: "ring full", 2.6 MB of 17 MB dropped, heard as stutter). The IO thread now only
+ * converts into this FIFO (1 s); a feeder thread tops the AoC ring up every PA_FEED_US.
+ * Single producer (HAL IO thread), single consumer (feeder); positions are monotonic frame counts.
+ */
+#define PA_FIFO_FR  48000u
+#define PA_FEED_US  4000u
+static int16_t pa_fifo[PA_FIFO_FR * PA_CH];
+static pthread_mutex_t pa_feed_lock = PTHREAD_MUTEX_INITIALIZER;   /* held by the feeder while it talks to the kernel */
+
+/* one kernel write of n frames from p; returns frames taken, -1 on a failed call */
+static int
+pa_spk_push(const int16_t *p, uint32_t n)
+{
+	uint64_t out[3] = { 0 };
+	uint32_t cnt = 3;
+	size_t bytes = (size_t)n * PA_CH * sizeof(int16_t);
+	kern_return_t kr = IOConnectCallMethod(pa_spk_conn, 1, NULL, 0, p, bytes, out, &cnt, NULL, NULL);
+	if (kr != KERN_SUCCESS) {
+		if (pa_spk_fail_log++ < 5) {
+			pa_log("speaker: write failed 0x%x, IO discarded from now on", kr);
+		}
+		return -1;
+	}
+	pa_spk_taken += out[0];
+	if (out[1] != pa_spk_played || pa_spk_h0 == 0) {
+		uint64_t h = mach_absolute_time();
+		if (pa_spk_h0 == 0) {
+			pa_spk_h0 = h;
+			pa_spk_p0 = out[1];
+		} else if (pa_spk_steps_logged < 12) {
+			pa_spk_steps_logged++;
+			pa_log("speaker: step +%llu bytes after %llu ticks (queued %llu)", (unsigned long long)(out[1] - pa_spk_played),
+			    (unsigned long long)(h - pa_spk_hlast), (unsigned long long)out[2]);
+		}
+		pa_spk_hlast = h;
+		pa_spk_plast = out[1];
+	}
+	pa_spk_played = out[1];
+	pa_spk_queued = out[2];
+	return (int)(out[0] / (PA_CH * sizeof(int16_t)));
+}
+
+static void *
+pa_feeder(void *arg)
+{
+	(void)arg;
+	/* time-constraint scheduling like a HAL IO thread: 4 ms period, 0.5 ms computation */
+	mach_timebase_info_data_t tb;
+	mach_timebase_info(&tb);
+	struct thread_time_constraint_policy pol;
+	pol.period = (uint32_t)((uint64_t)PA_FEED_US * 1000 * tb.denom / tb.numer);
+	pol.computation = pol.period / 8;
+	pol.constraint = pol.period / 2;
+	pol.preemptible = 1;
+	kern_return_t kr = thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY,
+	    (thread_policy_t)&pol, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+	pa_log("speaker: feeder up (time constraint 0x%x)", kr);
+	for (;;) {
+		pthread_mutex_lock(&pa_feed_lock);
+		if (pa_spk_on) {
+			pa_feed_loops++;
+			int low = 1;
+			for (;;) {
+				uint64_t r = atomic_load(&pa_fifo_r), w = atomic_load(&pa_fifo_w);
+				if (w == r) {
+					break;
+				}
+				uint32_t at = (uint32_t)(r % PA_FIFO_FR), k = (uint32_t)(w - r);
+				k = k > 1024 ? 1024 : k;
+				k = k > PA_FIFO_FR - at ? PA_FIFO_FR - at : k;
+				int t = pa_spk_push(&pa_fifo[at * PA_CH], k);
+				if (t < 0) {
+					pa_spk_on = 0;
+					break;
+				}
+				atomic_store(&pa_fifo_r, r + (uint64_t)t);
+				if ((uint32_t)t < k) {
+					low = 0;        /* ring full: topped up */
+					break;
+				}
+			}
+			if (low && pa_spk_on && pa_spk_queued < 2048) {
+				pa_feed_low++;          /* fifo ran dry with less than 512 frames (10.7 ms) left in the AoC ring */
+			}
+		}
+		pthread_mutex_unlock(&pa_feed_lock);
+		usleep(PA_FEED_US);
+	}
+	return NULL;
+}
+
+/* HAL IO thread: n frames of float32 stereo -> s16 stereo into the FIFO, scaled by the master volume (linear: the control
+ * reports 20*log10(scalar) dB) */
 static void
 pa_spk_write(const Float32 *src, UInt32 n)
 {
-	int16_t buf[1024 * PA_CH];
 	Float32 g = pa_volume;
 
-	while (n > 0 && pa_spk_on) {
-		UInt32 k = n > 1024 ? 1024 : n;
-		for (UInt32 i = 0; i < k * PA_CH; i++) {
-			Float32 v = src[i] * g;
+	if (!pa_spk_on) {
+		return;
+	}
+	uint64_t w = atomic_load(&pa_fifo_w), r = atomic_load(&pa_fifo_r);
+	uint64_t room = PA_FIFO_FR - (w - r);
+	if (n > room) {
+		pa_fifo_drop += n - room;
+		pa_spk_dropped += (uint64_t)(n - room) * PA_CH * sizeof(int16_t);
+		if (pa_spk_short_log++ < 10) {
+			pa_log("speaker: fifo full, %llu of %u frames dropped", (unsigned long long)(n - room), n);
+		}
+		n = (UInt32)room;
+	}
+	for (UInt32 f = 0; f < n; f++) {
+		uint32_t at = (uint32_t)((w + f) % PA_FIFO_FR);
+		for (UInt32 c = 0; c < PA_CH; c++) {
+			Float32 v = src[f * PA_CH + c] * g;
 			v = v > 1.0f ? 1.0f : v < -1.0f ? -1.0f : v;
-			buf[i] = (int16_t)(v * 32767.0f);
+			pa_fifo[at * PA_CH + c] = (int16_t)(v * 32767.0f);
 		}
-		uint64_t out[3] = { 0 };
-		uint32_t cnt = 3;
-		size_t bytes = (size_t)k * PA_CH * sizeof(int16_t);
-		kern_return_t kr = IOConnectCallMethod(pa_spk_conn, 1, NULL, 0, buf, bytes, out, &cnt, NULL, NULL);
-		if (kr != KERN_SUCCESS) {
-			if (pa_spk_fail_log++ < 5) {
-				pa_log("speaker: write failed 0x%x, IO discarded from now on", kr);
-			}
-			pa_spk_on = 0;
-			return;
-		}
-		pa_spk_taken += out[0];
-		pa_spk_dropped += bytes - out[0];
-		pa_spk_played = out[1];
-		pa_spk_queued = out[2];
-		if (out[0] < bytes && pa_spk_short_log++ < 10) {
-			pa_log("speaker: ring full, %llu of %zu bytes taken (queued %llu)", (unsigned long long)out[0], bytes, (unsigned long long)out[2]);
-		}
-		src += k * PA_CH;
-		n -= k;
+	}
+	atomic_store(&pa_fifo_w, w + n);
+	if (w + n - r > pa_fifo_max) {
+		pa_fifo_max = w + n - r;
 	}
 }
 
