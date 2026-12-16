@@ -36,6 +36,8 @@
  * route, and sets the first one whose description names a Bluetooth A2DP port ("-tacl", "-btaudio" or "BluetoothA2DP") as
  * AVSystemController_PickedRouteAttribute, once per cycle while it is not picked yet.
  * Usage: pixtone [DELAY [PERIOD [DUR [RING [TRACE [A2DP [PICK [IOBUF_MS [COUNT]]]]]]]]]   (defaults 90 30 5 1 0 1 1 0 0; COUNT 0 = forever)
+ * COUNT -1: no tone at all. pixtone only keeps the ringer state at 1 (checked every 10 s, forever) and does the A2DP/trace setup:
+ * the everyday mode on cheetah, where the phone has no ringer switch and the speaker route is culled while the state is 0.
  */
 #include <dlfcn.h>
 #include <notify.h>
@@ -319,6 +321,13 @@ main(int argc, char **argv)
 	}
 	if (a2dp == 1 || a2dp == 2) {
 		autoroute(a2dp == 1);
+	}
+	if (count < 0) {
+		out("ringer keeper: no tone, keeping %s at 1", RINGER);
+		for (;;) {
+			sleep(10);
+			(void)ringer(1);
+		}
 	}
 	sleep((unsigned)delay);
 	id session = MSG0(id, p_getClass("AVAudioSession"), "sharedInstance");
