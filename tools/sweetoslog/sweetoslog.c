@@ -324,7 +324,10 @@ attach(int32_t pid, const char *name)
 		    strcasestr(m, "slider") == NULL && strcasestr(m, "backlight") == NULL && strcasestr(m, "lux") == NULL &&
 		    strcasestr(m, "curve") == NULL && strcasestr(m, "aab") == NULL && strcasestr(m, "ramp") == NULL &&
 		    strcasestr(m, "edr") == NULL && strcasestr(m, "dimm") == NULL && strstr(m, "ALS") == NULL &&
-		    strstr(m, "CB") == NULL && strcasestr(m, "display") == NULL) {
+		    strstr(m, "CB") == NULL && strcasestr(m, "display") == NULL &&
+		    /* CA's own Metal compositor (2026-12-17): its texture-from-IOSurface and surface checks log through os_log */
+		    strcasestr(m, "metal") == NULL && strstr(m, "MTL") == NULL && strcasestr(m, "surface") == NULL &&
+		    strcasestr(m, "texture") == NULL && strcasestr(m, "render") == NULL) {
 			free(m);
 			return true;
 		}
