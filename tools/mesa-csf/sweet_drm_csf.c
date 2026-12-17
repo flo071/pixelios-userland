@@ -1280,6 +1280,16 @@ static int group_submit(struct drm_panthor_group_submit *s)
 	return 0;
 }
 
+/*
+ * Set by a client before its first TILER_HEAP_CREATE (SweetMetal does, libsweetgl does not): cap the initial chunks at
+ * 2. The whole heap stays CPU-mapped (bo_map_locked; unmapping it raised EXC_GUARD at the heap address, log
+ * rings2-20261217T060159Z, like the close path's comment), and PanVK's 5 x 2 MiB counted 10 MiB of iokit_mapped
+ * against the process: FitnessWidget (30 MiB jetsam limit) was killed with 21776 KB iokit_mapped right after its first
+ * Metal frame (log rings-20261217T054943Z). There is no growth path, so a client whose binning outgrows 4 MiB would
+ * fault; small Metal clients (widgets) bin a few hundred pixels square.
+ */
+int sweet_drm_csf_heap_small;
+
 static int heap_create(struct drm_panthor_tiler_heap_create *h)
 {
 	uint32_t id = 0;
@@ -1293,7 +1303,9 @@ static int heap_create(struct drm_panthor_tiler_heap_create *h)
 		}
 	if (!id || !h->chunk_size || (h->chunk_size & 0xFFF) || !h->initial_chunk_count)
 		return fail(EINVAL);
-	unsigned chunks = h->initial_chunk_count;	/* 32-chunk experiment (M4v) did not change the partial render */
+	unsigned chunks = h->initial_chunk_count;
+	if (sweet_drm_csf_heap_small && chunks > 2)
+		chunks = 2;	/* 32-chunk experiment (M4v) did not change the partial render */
 
 	total = 0x4000 + (uint64_t)h->chunk_size * chunks;	/* context page (16 KiB kernel page) + chunks */
 	trc("sweet_drm_csf: heap %u: chunk %#x x %u (asked %u, max %u, target %u) = %#llx bytes\n", id, h->chunk_size, chunks,
