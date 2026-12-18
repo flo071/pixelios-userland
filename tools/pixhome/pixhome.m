@@ -10,6 +10,8 @@
  * 217/310 mid-grey samples (cycle-20261217T170203Z); without it the band equals its surroundings (cycle-20261217T172029Z).
  *
  * PIXHOME_MODE: absent or 2 = stand-in pill (default), 1 = only drop the filter, 0 = log only.
+ * PIXHOME_FILTERLOG=1 (2026-12-18, blur on CA's Metal compositor): log every distinct (setter, layer class, filter types,
+ * backdrop enabled) once, at most 300 lines - does SpringBoard hand CA backdrop layers with blur filters at all?
  */
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
@@ -47,7 +49,7 @@ smtl_log(const char *fmt, ...)	/* one line to the console (the USB log) and stde
 	}
 }
 
-static int mode;
+static int mode, filterlog;
 static IMP orig_filters, orig_comp, orig_back, orig_bounds;
 static const char pill_key = 0;
 
@@ -118,10 +120,46 @@ report(CALayer *l, const char *what, id f)
 	}
 }
 
+static void
+filter_log(CALayer *l, const char *what, NSArray *a)
+{
+	static NSMutableSet *seen;
+	static unsigned n;
+	NSMutableString *k;
+	SEL en = sel_registerName("isEnabled");
+
+	if (!filterlog || n >= 300) {
+		return;
+	}
+	k = [NSMutableString stringWithFormat:@"%s on %s:", what, object_getClassName(l)];
+	for (id f in a) {
+		id r = [f respondsToSelector:sel_registerName("valueForKey:")] && [ftype(f) isEqual:@"gaussianBlur"] ?
+		    [f valueForKey:@"inputRadius"] : nil;
+
+		[k appendFormat:@" %@%@", ftype(f) ?: [f description], r != nil ? [NSString stringWithFormat:@"(r=%@)", r] : @""];
+	}
+	if ([l respondsToSelector:en]) {
+		[k appendFormat:@" enabled=%d", ((BOOL (*)(id, SEL))objc_msgSend)(l, en)];
+	}
+	@synchronized ([CALayer class]) {
+		if (seen == nil) {
+			seen = [[NSMutableSet alloc] init];
+		}
+		if ([seen containsObject:k]) {
+			return;
+		}
+		[seen addObject:k];
+		n++;
+	}
+	smtl_log("%s", [k UTF8String]);
+}
+
 static NSArray *
 strip(CALayer *l, const char *what, NSArray *a)
 {
 	NSMutableArray *out = nil;
+
+	filter_log(l, what, a);
 
 	for (id f in a) {
 		if (is_home(f)) {
@@ -155,6 +193,9 @@ my_back(CALayer *self, SEL _cmd, NSArray *a)
 static void
 my_comp(CALayer *self, SEL _cmd, id f)
 {
+	if (f != nil) {
+		filter_log(self, "compositingFilter", @[ f ]);
+	}
 	if (is_home(f)) {
 		report(self, "compositingFilter", f);
 		if (mode >= 1) {
@@ -174,9 +215,10 @@ pixhome_init(void)
 	Class c = objc_getClass("CALayer");
 
 	mode = m != NULL ? atoi(m) : 2;
+	filterlog = getenv("PIXHOME_FILTERLOG") != NULL;
 	orig_filters = method_setImplementation(class_getInstanceMethod(c, @selector(setFilters:)), (IMP)my_filters);
 	orig_back = method_setImplementation(class_getInstanceMethod(c, @selector(setBackgroundFilters:)), (IMP)my_back);
 	orig_bounds = method_setImplementation(class_getInstanceMethod(c, @selector(setBounds:)), (IMP)my_bounds);
 	orig_comp = method_setImplementation(class_getInstanceMethod(c, @selector(setCompositingFilter:)), (IMP)my_comp);
-	smtl_log("hooks in (mode %d)", mode);
+	smtl_log("hooks in (mode %d, filter log %d)", mode, filterlog);
 }
