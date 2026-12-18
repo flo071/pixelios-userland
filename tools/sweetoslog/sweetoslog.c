@@ -327,7 +327,10 @@ attach(int32_t pid, const char *name)
 		    strstr(m, "CB") == NULL && strcasestr(m, "display") == NULL &&
 		    /* CA's own Metal compositor (2026-12-17): its texture-from-IOSurface and surface checks log through os_log */
 		    strcasestr(m, "metal") == NULL && strstr(m, "MTL") == NULL && strcasestr(m, "surface") == NULL &&
-		    strcasestr(m, "texture") == NULL && strcasestr(m, "render") == NULL) {
+		    strcasestr(m, "texture") == NULL && strcasestr(m, "render") == NULL &&
+		    /* CA_PRINT_BACKDROPS / CA_PRINT_OFFSCREENS (2026-12-18): why CA draws no blur passes on cheetah */
+		    strcasestr(m, "backdrop") == NULL && strcasestr(m, "offscreen") == NULL &&
+		    strcasestr(m, "blur") == NULL && strcasestr(m, "filter") == NULL) {
 			free(m);
 			return true;
 		}
