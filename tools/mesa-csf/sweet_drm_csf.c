@@ -86,6 +86,9 @@ static void dbg(const char *fmt, ...)
 
 typedef unsigned int mach_port_t;
 typedef int kern_return_t;
+#ifndef kIOReturnBadArgument
+#define kIOReturnBadArgument ((kern_return_t)0xe00002c2)	/* IOKit/IOReturn.h: iokit_common_err(0x2c2) */
+#endif
 typedef mach_port_t io_connect_t;
 extern mach_port_t mach_task_self_;
 
@@ -1015,7 +1018,20 @@ static int vm_bind(struct drm_panthor_vm_bind *b)
 			in[2] = op->va;
 			in[3] = op->size;
 			in[4] = 1u | ((op->flags & DRM_PANTHOR_VM_BIND_OP_MAP_READONLY) ? 0 : 2u) | ((op->flags & DRM_PANTHOR_VM_BIND_OP_MAP_NOEXEC) ? 0 : 4u);
-			kr = call(3, in, 5, NULL, 0);
+			/*
+			 * MAP_UNCACHED -> SWEET_CSF_MAP_UC (8, kernel patch 0520): PanVK keeps sync objects and queue contexts out of the GPU L2;
+			 * kernels before 0520 refuse the bit (kIOReturnBadArgument) and map everything uncached anyway, so retry without it.
+			 */
+			if (op->flags & DRM_PANTHOR_VM_BIND_OP_MAP_UNCACHED) {
+				in[4] |= 8u;
+				kr = call(3, in, 5, NULL, 0);
+				if (kr == kIOReturnBadArgument) {
+					in[4] &= ~8u;
+					kr = call(3, in, 5, NULL, 0);
+				}
+			} else {
+				kr = call(3, in, 5, NULL, 0);
+			}
 		} else if (type == (uint32_t)DRM_PANTHOR_VM_BIND_OP_TYPE_UNMAP) {
 			in[0] = op->va;
 			in[1] = op->size;
