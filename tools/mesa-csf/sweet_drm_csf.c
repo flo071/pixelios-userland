@@ -143,6 +143,48 @@ static int dbg_klog(const char *b, size_t n)
 	return pIOConnectCallMethod(conn, 10, NULL, 0, b, n, NULL, NULL, NULL, NULL) ? -1 : 0;
 }
 
+/*
+ * SWEET_CSF_STATS=1: user-client calls per selector, counted with the time spent in them, one line every 10 s through the kernel log
+ * (1 boNew, 2 boClose, 3 vmBind, 4 vmUnbind, 7 submit, 8 wait). The iTensor Pixel 9 Pro port found CoreAnimation making ~115 BO
+ * create / bind / unbind / destroy calls a frame at 70-100 us each (its Mesa patches 0012/0013); this tells whether we do the same.
+ */
+static int stats_on = -1;
+static uint64_t st_n[16], st_ns[16], st_t0;
+
+static uint64_t now_ns(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);	/* = Mesa's os_time_get_nano() */
+	return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+
+static void stats_note(uint32_t sel, uint64_t ns)
+{
+	uint64_t t = now_ns();
+	char b[240];
+	int k;
+
+	if (sel < 16) {
+		st_n[sel]++;
+		st_ns[sel] += ns;
+	}
+	if (st_t0 == 0)
+		st_t0 = t;
+	if (t - st_t0 < 10000000000ull)
+		return;
+	k = snprintf(b, sizeof(b), "sweet_drm_csf: [%d %s] calls in %llu ms: boNew %llu (%llu us) boClose %llu (%llu us) bind %llu (%llu us) "
+	    "unbind %llu (%llu us) submit %llu (%llu us) wait %llu (%llu us)\n", (int)getpid(), getprogname(), (unsigned long long)((t - st_t0) / 1000000),
+	    (unsigned long long)st_n[1], (unsigned long long)(st_ns[1] / 1000), (unsigned long long)st_n[2], (unsigned long long)(st_ns[2] / 1000),
+	    (unsigned long long)st_n[3], (unsigned long long)(st_ns[3] / 1000), (unsigned long long)st_n[4], (unsigned long long)(st_ns[4] / 1000),
+	    (unsigned long long)st_n[7], (unsigned long long)(st_ns[7] / 1000), (unsigned long long)st_n[8], (unsigned long long)(st_ns[8] / 1000));
+	if (k > 0)
+		(void)dbg_klog(b, (size_t)k < sizeof(b) ? (size_t)k : sizeof(b) - 1);
+	memset(st_n, 0, sizeof(st_n));
+	memset(st_ns, 0, sizeof(st_ns));
+	st_t0 = t;
+}
+
 static kern_return_t call(uint32_t sel, const uint64_t *in, uint32_t nin, uint64_t *out, uint32_t nout)
 {
 	static unsigned traced;
@@ -154,7 +196,19 @@ static kern_return_t call(uint32_t sel, const uint64_t *in, uint32_t nin, uint64
 		traced++;
 		trc("sweet_drm_csf: call %u sel %u in0 %#llx enter\n", traced, sel, nin ? (unsigned long long)in[0] : 0ull);
 	}
-	kr = pIOConnectCallMethod(conn, sel, in, nin, NULL, 0, out, out ? &n : NULL, NULL, NULL);
+	if (stats_on < 0) {
+		const char *e = getenv("SWEET_CSF_STATS");
+
+		stats_on = e && e[0] == '1';
+	}
+	if (stats_on) {
+		uint64_t t0 = now_ns();
+
+		kr = pIOConnectCallMethod(conn, sel, in, nin, NULL, 0, out, out ? &n : NULL, NULL, NULL);
+		stats_note(sel, now_ns() - t0);
+	} else {
+		kr = pIOConnectCallMethod(conn, sel, in, nin, NULL, 0, out, out ? &n : NULL, NULL, NULL);
+	}
 	if (tr)
 		trc("sweet_drm_csf: call sel %u -> %#x\n", sel, kr);
 	return kr;
@@ -215,14 +269,6 @@ int sweet_drm_csf_open(void)
 		dev_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
 	pthread_mutex_unlock(&lk);
 	return dev_fd;
-}
-
-static uint64_t now_ns(void)
-{
-	struct timespec t;
-
-	clock_gettime(CLOCK_MONOTONIC, &t);	/* = Mesa's os_time_get_nano() */
-	return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
 }
 
 /* ---- syncobjs ---- */
