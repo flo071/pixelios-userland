@@ -1528,6 +1528,7 @@ static int heap_create(struct drm_panthor_tiler_heap_create *h)
 {
 	uint32_t id = 0;
 	uint64_t total, in[5], out[2], va;
+	kern_return_t kr;
 	uint8_t *cpu;
 
 	for (uint32_t i = 1; i <= MAX_HEAP; i++)
@@ -1551,8 +1552,15 @@ static int heap_create(struct drm_panthor_tiler_heap_create *h)
 	}
 	trc("sweet_drm_csf: heap %u: bo %llu len %#llx\n", id, (unsigned long long)out[0], (unsigned long long)out[1]);
 	va = HEAP_VA + (uint64_t)id * HEAP_STRIDE;
-	in[0] = out[0]; in[1] = 0; in[2] = va; in[3] = out[1]; in[4] = 3;	/* RD|WR, NX */
-	if (call(3, in, 5, NULL, 0)) {
+	/* RD|WR, NX, uncached (SWEET_CSF_MAP_UC): the tiler reads back what the shader cores write to the heap, so it stays out of
+	 * the GPU L2 as in the iTensor Pixel 9 Pro port (tiler heaps uncached); kernels before patch 0520 refuse the bit, retry without */
+	in[0] = out[0]; in[1] = 0; in[2] = va; in[3] = out[1]; in[4] = 3 | 8;
+	kr = call(3, in, 5, NULL, 0);
+	if (kr == kIOReturnBadArgument) {
+		in[4] = 3;
+		kr = call(3, in, 5, NULL, 0);
+	}
+	if (kr) {
 		uint64_t c = out[0];
 
 		call(2, &c, 1, NULL, 0);
