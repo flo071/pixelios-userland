@@ -120,7 +120,7 @@ static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
 static io_connect_t conn;
 static int dev_fd = -1;
 static struct sweet_csf_info info;
-static struct { uint64_t size; void *cpu; uint32_t surf, fgrp; uint64_t fseq, wmark; int gpuonly; } bo[MAX_BO + 1];   /* gpuonly: created NO_MMAP (never CPU-mapped) */   /* wmark: GPU writes submitted (dma-buf IMPORT with WRITE) */
+static struct { uint64_t size; void *cpu; uint32_t surf, fgrp; uint64_t fseq, wmark; } bo[MAX_BO + 1];   /* wmark: GPU writes submitted (dma-buf IMPORT with WRITE) */
 /* surf: IOSurface id of an import (selector 11), else 0. fgrp/fseq: the BO's implicit fence (the dma-buf reservation of Linux), set by
  * DMA_BUF_IOCTL_IMPORT_SYNC_FILE on a prime fd of it; fgrp 0 = none */
 #define MAX_SFD	32
@@ -832,7 +832,6 @@ int drmCloseBufferHandle(int fd, uint32_t h)
 	bo[h].size = 0;
 	bo[h].surf = 0;
 	bo[h].fgrp = 0;
-	bo[h].gpuonly = 0;
 	pthread_mutex_unlock(&lk);
 	return r ? fail(r) : 0;
 }
@@ -1024,11 +1023,11 @@ static int vm_bind(struct drm_panthor_vm_bind *b)
 			 * kernels before 0520 refuse the bit (kIOReturnBadArgument) and map everything uncached anyway, so retry without it.
 			 */
 			/*
-			 * Only memory the CPU never maps may sit in the GPU L2 (kernel patch 0520, sweetcsfcached=1): caching every BO but PanVK's
-			 * MAP_UNCACHED pool still hung a fragment/tiler job for good (run cycle-20261219T084833Z). BOs created NO_MMAP (images and
-			 * scratch only the GPU touches) are cached; every other bind asks for SWEET_CSF_MAP_UC.
+			 * Everything but PanVK's MAP_UNCACHED pool (sync objects, queue contexts) may sit in the GPU L2 (kernel patch 0520,
+			 * sweetcsfcached=1; cached pages outer shareable). Caching only NO_MMAP BOs (shim 173763b) was a dead end: the hangs and
+			 * glitches came from the missing shareability, not from which BOs were cached.
 			 */
-			if ((op->flags & DRM_PANTHOR_VM_BIND_OP_MAP_UNCACHED) || op->bo_handle == 0 || op->bo_handle > MAX_BO || !bo[op->bo_handle].gpuonly) {
+			if (op->flags & DRM_PANTHOR_VM_BIND_OP_MAP_UNCACHED) {
 				in[4] |= 8u;
 				kr = call(3, in, 5, NULL, 0);
 				if (kr == kIOReturnBadArgument) {
@@ -1090,6 +1089,7 @@ static int heap_create(struct drm_panthor_tiler_heap_create *h)
 {
 	uint32_t id = 0;
 	uint64_t total, in[5], out[2], va;
+	kern_return_t kr;
 	uint8_t *cpu;
 
 	for (uint32_t i = 1; i <= MAX_HEAP; i++)
@@ -1109,8 +1109,15 @@ static int heap_create(struct drm_panthor_tiler_heap_create *h)
 	}
 	trc("sweet_drm_csf: heap %u: bo %llu len %#llx\n", id, (unsigned long long)out[0], (unsigned long long)out[1]);
 	va = HEAP_VA + (uint64_t)id * HEAP_STRIDE;
-	in[0] = out[0]; in[1] = 0; in[2] = va; in[3] = out[1]; in[4] = 3;	/* RD|WR, NX */
-	if (call(3, in, 5, NULL, 0)) {
+	/* RD|WR, NX, uncached (SWEET_CSF_MAP_UC): the tiler reads back what the shader cores write to the heap, so it stays out of
+	 * the GPU L2 as in the iTensor Pixel 9 Pro port (tiler heaps uncached); kernels before patch 0520 refuse the bit, retry without */
+	in[0] = out[0]; in[1] = 0; in[2] = va; in[3] = out[1]; in[4] = 3 | 8;
+	kr = call(3, in, 5, NULL, 0);
+	if (kr == kIOReturnBadArgument) {
+		in[4] = 3;
+		kr = call(3, in, 5, NULL, 0);
+	}
+	if (kr) {
 		uint64_t c = out[0];
 
 		call(2, &c, 1, NULL, 0);
@@ -1196,7 +1203,6 @@ int drmIoctl(int fd, unsigned long request, void *arg)
 		c->size = out[1];
 		bo[out[0]].size = out[1];
 		bo[out[0]].cpu = NULL;
-		bo[out[0]].gpuonly = (c->flags & DRM_PANTHOR_BO_NO_MMAP) != 0;
 		break;
 	}
 	case DRM_IOCTL_PANTHOR_BO_MMAP_OFFSET: {
