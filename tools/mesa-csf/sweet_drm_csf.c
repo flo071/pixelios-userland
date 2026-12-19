@@ -120,7 +120,7 @@ static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
 static io_connect_t conn;
 static int dev_fd = -1;
 static struct sweet_csf_info info;
-static struct { uint64_t size; void *cpu; uint32_t surf, fgrp; uint64_t fseq, wmark; } bo[MAX_BO + 1];   /* wmark: GPU writes submitted (dma-buf IMPORT with WRITE) */
+static struct { uint64_t size; void *cpu; uint32_t surf, fgrp; uint64_t fseq, wmark; int gpuonly; } bo[MAX_BO + 1];   /* gpuonly: created NO_MMAP (never CPU-mapped) */   /* wmark: GPU writes submitted (dma-buf IMPORT with WRITE) */
 /* surf: IOSurface id of an import (selector 11), else 0. fgrp/fseq: the BO's implicit fence (the dma-buf reservation of Linux), set by
  * DMA_BUF_IOCTL_IMPORT_SYNC_FILE on a prime fd of it; fgrp 0 = none */
 #define MAX_SFD	32
@@ -832,6 +832,7 @@ int drmCloseBufferHandle(int fd, uint32_t h)
 	bo[h].size = 0;
 	bo[h].surf = 0;
 	bo[h].fgrp = 0;
+	bo[h].gpuonly = 0;
 	pthread_mutex_unlock(&lk);
 	return r ? fail(r) : 0;
 }
@@ -1022,7 +1023,12 @@ static int vm_bind(struct drm_panthor_vm_bind *b)
 			 * MAP_UNCACHED -> SWEET_CSF_MAP_UC (8, kernel patch 0520): PanVK keeps sync objects and queue contexts out of the GPU L2;
 			 * kernels before 0520 refuse the bit (kIOReturnBadArgument) and map everything uncached anyway, so retry without it.
 			 */
-			if (op->flags & DRM_PANTHOR_VM_BIND_OP_MAP_UNCACHED) {
+			/*
+			 * Only memory the CPU never maps may sit in the GPU L2 (kernel patch 0520, sweetcsfcached=1): caching every BO but PanVK's
+			 * MAP_UNCACHED pool still hung a fragment/tiler job for good (run cycle-20261219T084833Z). BOs created NO_MMAP (images and
+			 * scratch only the GPU touches) are cached; every other bind asks for SWEET_CSF_MAP_UC.
+			 */
+			if ((op->flags & DRM_PANTHOR_VM_BIND_OP_MAP_UNCACHED) || op->bo_handle == 0 || op->bo_handle > MAX_BO || !bo[op->bo_handle].gpuonly) {
 				in[4] |= 8u;
 				kr = call(3, in, 5, NULL, 0);
 				if (kr == kIOReturnBadArgument) {
@@ -1190,6 +1196,7 @@ int drmIoctl(int fd, unsigned long request, void *arg)
 		c->size = out[1];
 		bo[out[0]].size = out[1];
 		bo[out[0]].cpu = NULL;
+		bo[out[0]].gpuonly = (c->flags & DRM_PANTHOR_BO_NO_MMAP) != 0;
 		break;
 	}
 	case DRM_IOCTL_PANTHOR_BO_MMAP_OFFSET: {
