@@ -431,6 +431,8 @@ static void so_xpush(uint32_t h, uint32_t g, uint32_t cs, uint64_t seq)
 	so[h].xn++;
 }
 
+static __thread int so_unlock_ok;	/* set by drmSyncobjWait / TimelineWait: so_poll may drop lk for the kernel wait */
+
 static int so_poll(uint32_t h, uint64_t timeout_us)
 {
 	uint64_t in[4];
@@ -442,7 +444,20 @@ static int so_poll(uint32_t h, uint64_t timeout_us)
 		in[1] = so[h].seq;
 		in[2] = xpending ? 0 : timeout_us;
 		in[3] = so[h].cs;
-		kr = call8(in);
+		if (so_unlock_ok && in[2] != 0) {
+			/*
+			 * drmSyncobjWait / TimelineWait only (2026-12-26): the kernel wait runs without lk, so a second thread (SweetMetal's
+			 * completion queue waiting for a fence) no longer stops the render thread's submits for the whole wait. The syncobj
+			 * may change meanwhile: its result is used only if it still names the same job.
+			 */
+			pthread_mutex_unlock(&lk);
+			kr = call8(in);
+			pthread_mutex_lock(&lk);
+			if (!so[h].used || so[h].grp != (uint32_t)in[0] || so[h].seq != in[1] || so[h].cs != (uint32_t)in[3])
+				return (so[h].grp || so[h].xn) ? 1 : 0;
+		} else {
+			kr = call8(in);
+		}
 		if (kr == 0) {
 			if (xpending) {
 				if (so[h].pend_val > so[h].vdef)
@@ -593,8 +608,10 @@ int drmSyncobjWait(int fd, uint32_t *handles, unsigned n, int64_t timeout_nsec, 
 	    (unsigned long long)now_ns(), flags);
 	for (unsigned i = 0; i < n; i++) {
 		pthread_mutex_lock(&lk);
+		so_unlock_ok = 1;
 		int r = (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE) ? so_available(handles[i], 1) :
 		    so_wait_point(handles[i], 1, (uint64_t)timeout_nsec);
+		so_unlock_ok = 0;
 		pthread_mutex_unlock(&lk);
 		if (r == 0 && !(flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL)) {
 			if (first)
@@ -616,8 +633,10 @@ int drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points, unsigned
 	    (unsigned long long)(n && points ? points[0] : 0), (long long)timeout_nsec, (unsigned long long)now_ns(), flags);
 	for (unsigned i = 0; i < n; i++) {
 		pthread_mutex_lock(&lk);
+		so_unlock_ok = 1;
 		int r = (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE) ? so_available(handles[i], points ? points[i] : 1) :
 		    so_wait_point(handles[i], points ? points[i] : 1, (uint64_t)timeout_nsec);
+		so_unlock_ok = 0;
 		pthread_mutex_unlock(&lk);
 		if (r == 0 && !(flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL)) {
 			if (first)
