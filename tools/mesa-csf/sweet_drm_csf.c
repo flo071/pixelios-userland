@@ -259,6 +259,11 @@ static void stats_note(uint32_t sel, uint64_t ns)
 	st_t0 = t;
 }
 
+/* long-wait witness (2026-12-26): time spent inside selector 8 and its last results, read by so_wait_point */
+static uint64_t w8_ns, w8_calls;
+static uint32_t w8_last_kr, w8_last_g, w8_last_cs;
+static uint64_t w8_last_seq, w8_last_to;
+
 static kern_return_t call(uint32_t sel, const uint64_t *in, uint32_t nin, uint64_t *out, uint32_t nout)
 {
 	static unsigned traced;
@@ -285,6 +290,39 @@ static kern_return_t call(uint32_t sel, const uint64_t *in, uint32_t nin, uint64
 	}
 	if (tr)
 		trc("sweet_drm_csf: call sel %u -> %#x\n", sel, kr);
+	return kr;
+}
+
+static kern_return_t call8(const uint64_t *in);
+/* a blocking CPU wait outside so_wait_point (10 s timeout); logs when it took over 1 s (long-wait witness) */
+static kern_return_t call8_block(const char *where, const uint64_t *in)
+{
+	static unsigned n;
+	uint64_t t0 = now_ns();
+	kern_return_t kr = call8(in);
+	uint64_t ns = now_ns() - t0;
+
+	if (ns >= 1000000000ull && n < 20) {
+		n++;
+		dbg("sweet_drm_csf: [%d %s] long wait %s: grp %llu cs %llu seq %llu took %llu ms -> %#x\n", (int)getpid(), getprogname(), where,
+		    (unsigned long long)in[0], (unsigned long long)in[3], (unsigned long long)in[1], (unsigned long long)(ns / 1000000), (uint32_t)kr);
+	}
+	return kr;
+}
+
+/* selector 8 with the long-wait witness's bookkeeping */
+static kern_return_t call8(const uint64_t *in)
+{
+	uint64_t t0 = now_ns();
+	kern_return_t kr = call(8, in, 4, NULL, 0);
+
+	w8_ns += now_ns() - t0;
+	w8_calls++;
+	w8_last_kr = (uint32_t)kr;
+	w8_last_g = (uint32_t)in[0];
+	w8_last_seq = in[1];
+	w8_last_to = in[2];
+	w8_last_cs = (uint32_t)in[3];
 	return kr;
 }
 
@@ -368,7 +406,7 @@ static int so_xpoll(uint32_t h, uint64_t timeout_us)	/* poll the extra pending s
 
 	for (unsigned i = 0; i < so[h].xn; i++) {
 		uint64_t in[4] = { so[h].xp[i].grp, so[h].xp[i].seq, k == 0 ? timeout_us : 0, so[h].xp[i].cs };
-		kern_return_t kr = call(8, in, 4, NULL, 0);
+		kern_return_t kr = call8(in);
 
 		if ((uint32_t)kr == 0xe00002d6u)
 			so[h].xp[k++] = so[h].xp[i];	/* still running: keep (an unknown seqno counts as long done) */
@@ -383,7 +421,7 @@ static void so_xpush(uint32_t h, uint32_t g, uint32_t cs, uint64_t seq)
 	if (so[h].xn == SO_XP) {
 		uint64_t in[4] = { so[h].xp[0].grp, so[h].xp[0].seq, 10000000, so[h].xp[0].cs };
 
-		(void)call(8, in, 4, NULL, 0);
+		(void)call8_block("xpush (pending list full)", in);
 		memmove(&so[h].xp[0], &so[h].xp[1], sizeof(so[h].xp[0]) * (SO_XP - 1));
 		so[h].xn--;
 	}
@@ -404,7 +442,7 @@ static int so_poll(uint32_t h, uint64_t timeout_us)
 		in[1] = so[h].seq;
 		in[2] = xpending ? 0 : timeout_us;
 		in[3] = so[h].cs;
-		kr = call(8, in, 4, NULL, 0);
+		kr = call8(in);
 		if (kr == 0) {
 			if (xpending) {
 				if (so[h].pend_val > so[h].vdef)
@@ -457,7 +495,38 @@ static int so_available(uint32_t h, uint64_t point)
 }
 
 static void mq_sync_dump(const char *why);
+/*
+ * Long-wait witness (2026-12-26, run cycle-20261226T213914Z: backboardd stood ~10 s twice in so_wait_point with no kernel stall
+ * line): a CPU wait over 1 s logs how long of it was spent inside the kernel's wait (selector 8), how many polls it took and the
+ * last poll's result, so a GPU job that runs long (kernel time ~ wall time) and a poll that returns at once (spinning) can be told apart.
+ */
+static void so_wait_witness(const char *how, uint32_t h, uint64_t point, uint64_t t0, uint64_t ns0, uint64_t calls0)
+{
+	static unsigned n;
+	uint64_t wall = now_ns() - t0;
+
+	if (wall < 1000000000ull || n >= 40)
+		return;
+	n++;
+	dbg("sweet_drm_csf: [%d %s] long wait %s: so %u point %llu after %llu ms, %llu ms in the kernel wait over %llu polls; val %llu "
+	    "pending grp %u cs %u seq %llu -> %llu, xn %u; last poll grp %u cs %u seq %llu timeout %llu us -> %#x\n", (int)getpid(), getprogname(),
+	    how, h, (unsigned long long)point, (unsigned long long)(wall / 1000000), (unsigned long long)((w8_ns - ns0) / 1000000),
+	    (unsigned long long)(w8_calls - calls0), (unsigned long long)so[h].val, so[h].grp, so[h].cs, (unsigned long long)so[h].seq,
+	    (unsigned long long)so[h].pend_val, so[h].xn, w8_last_g, w8_last_cs, (unsigned long long)w8_last_seq,
+	    (unsigned long long)w8_last_to, w8_last_kr);
+}
+
+static int so_wait_point_inner(uint32_t h, uint64_t point, uint64_t abs_ns);
 static int so_wait_point(uint32_t h, uint64_t point, uint64_t abs_ns)
+{
+	uint64_t t0 = now_ns(), ns0 = w8_ns, calls0 = w8_calls;
+	int r = so_wait_point_inner(h, point, abs_ns);
+
+	so_wait_witness(r == 0 ? "done" : "FAILED", h, point, t0, ns0, calls0);
+	return r;
+}
+
+static int so_wait_point_inner(uint32_t h, uint64_t point, uint64_t abs_ns)
 {
 	uint64_t t0 = now_ns();
 	int dumped = 0;
@@ -865,7 +934,7 @@ static int dmabuf_ioctl(int fd, unsigned long request, void *arg)
 		if (bo[h].fgrp && (bo[h].fgrp != sf[i].grp || bo[h].fcs != sf[i].cs)) {
 			uint64_t in[4] = { bo[h].fgrp, bo[h].fseq, 10000000, bo[h].fcs };
 
-			(void)call(8, in, 4, NULL, 0);
+			(void)call8_block("BO fence replaced", in);
 		}
 		if (bo[h].fgrp != sf[i].grp || bo[h].fcs != sf[i].cs || sf[i].seq > bo[h].fseq) {
 			bo[h].fgrp = sf[i].grp;
