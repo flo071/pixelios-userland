@@ -1657,6 +1657,13 @@ static int group_submit(struct drm_panthor_group_submit *s)
  * fault; small Metal clients (widgets) bin a few hundred pixels square.
  */
 int sweet_drm_csf_heap_small;
+/*
+ * Set by a client before its first TILER_HEAP_CREATE (SweetMetal does for backboardd, 2026-12-27): at least this many initial
+ * chunks when heap_small is off. There is still no growth path, and a tiler that outgrows its heap waits for chunks forever: with
+ * merged render passes (one pass carries many CA draws) backboardd's 2 x 2 MiB heap hung the GPU (run cycle-20261227T042713Z: cs 0
+ * blocked with req_resource 0xc000c, the fragment and compute subqueues waiting on it).
+ */
+int sweet_drm_csf_heap_min;
 
 static int heap_create(struct drm_panthor_tiler_heap_create *h)
 {
@@ -1675,6 +1682,8 @@ static int heap_create(struct drm_panthor_tiler_heap_create *h)
 	unsigned chunks = h->initial_chunk_count;
 	if (sweet_drm_csf_heap_small && chunks > 2)
 		chunks = 2;	/* 32-chunk experiment (M4v) did not change the partial render */
+	else if (!sweet_drm_csf_heap_small && sweet_drm_csf_heap_min > 0 && chunks < (unsigned)sweet_drm_csf_heap_min)
+		chunks = (unsigned)sweet_drm_csf_heap_min;
 
 	total = 0x4000 + (uint64_t)h->chunk_size * chunks;	/* context page (16 KiB kernel page) + chunks */
 	trc("sweet_drm_csf: heap %u: chunk %#x x %u (asked %u, max %u, target %u) = %#llx bytes\n", id, h->chunk_size, chunks,
