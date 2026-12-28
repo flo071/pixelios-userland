@@ -25,6 +25,7 @@ tools/mesa-csf/libsweetgl.dylib
 tools/sweetoslog/sweetoslog
 tools/pixbright/pixbright
 tools/pixhome/pixhome.dylib
+tools/pixhang/pixhang.dylib
 tools/pixxr/pixxr.dylib
 tools/pixosaudio/out/
 tools/pixtone/pixtone
