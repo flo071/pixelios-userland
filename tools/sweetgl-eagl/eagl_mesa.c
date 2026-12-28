@@ -491,12 +491,47 @@ static int bind_to_current_texture(const struct sweet_gl_surface *s)
       struct pipe_resource *res = import_resource(s);
       if (!res) {
          int err = errno ? errno : EIO;
+         enum pipe_format pf = surface_pipe_format(s);
+
          sweet_gap("surface", "dma-buf import failed errno %d (pitch alignment / format?)", err);
          {
             static unsigned failed;
-            if (failed < 8) { failed++; fprintf(stderr, "sweetgl: import of surface id %u fmt 0x%x pipe fmt %d %ux%u pitch %u failed: errno %d\n", s->id, (unsigned)s->format, (int)surface_pipe_format(s), s->w, s->h, s->bytes_per_row, err); }
+            if (failed < 8) { failed++; fprintf(stderr, "sweetgl: import of surface id %u fmt 0x%x pipe fmt %d %ux%u pitch %u failed: errno %d\n", s->id, (unsigned)s->format, (int)pf, s->w, s->h, s->bytes_per_row, err); }
          }
          sweet_drm_mali_release_surface(s->id);   /* no-op if Mesa took the handle (its resource free closes it) */
+         /*
+          * Fallback (2026-12-07): Mali rejects a linear import whose pitch is not 64-aligned (or whose
+          * format is unknown). CA's small blur/mask surfaces (23x23 pitch 92, 28x28 pitch 112, 180x179
+          * pitch 720 ...) are exactly that, and losing them left the app drawer without its blur. Sample
+          * them through the copy path (a plain texture uploaded from the CPU mapping) instead of failing
+          * the bind: stale content is better than no surface, and the upload happens per texImageIOSurface.
+          */
+         if (pf != PIPE_FORMAT_NONE) {
+            /*
+             * The attach path carries no CPU address; look the surface up by id and lock it, so the copy
+             * path can read it (CA's small blur/LUT surfaces are sampled only).
+             */
+            struct sweet_gl_surface tmp = *s;
+            IOSurfaceRef ref = s->cpu == NULL && s->id != 0 ? IOSurfaceLookup((IOSurfaceID)s->id) : NULL;
+            int locked = 0;
+
+            if (ref != NULL && IOSurfaceLock(ref, kIOSurfaceLockReadOnly, NULL) == 0) {
+               locked = 1;
+               tmp.cpu = IOSurfaceGetBaseAddress(ref);
+            }
+            if (tmp.cpu != NULL) {
+               static unsigned fellback;
+               if (fellback < 8) { fellback++; fprintf(stderr, "sweetgl: import fallback: surface id %u %ux%u pitch %u -> copy path\n", s->id, s->w, s->h, s->bytes_per_row); }
+               if (upload_surface(&tmp, pf) == 0) {
+                  sweet_gap("surface", "import fallback used the copy path (unaligned pitch)");
+                  if (locked) IOSurfaceUnlock(ref, kIOSurfaceLockReadOnly, NULL);
+                  if (ref != NULL) CFRelease(ref);
+                  return 0;
+               }
+            }
+            if (locked) IOSurfaceUnlock(ref, kIOSurfaceLockReadOnly, NULL);
+            if (ref != NULL) CFRelease(ref);
+         }
          return -err;
       }
       e = old;
@@ -1063,10 +1098,37 @@ int sweet_mesa_unit_tex2d_size(unsigned unit, unsigned *w, unsigned *h)
    struct gl_texture_object *t = ctx->Texture.Unit[unit].CurrentTex[TEXTURE_2D_INDEX];
    struct gl_texture_image *img0 = t ? t->Image[0][t->Attrib.BaseLevel] : NULL;
    if (!img0 || !img0->Width || !img0->Height) {
+      /*
+       * 2026-12-07: CoreAnimation fills the *RECTANGLE* target (often the default texture object, name 0)
+       * and the shader rewrite samples 2D, so the 2D slot has no image - the inverse-size uniform stayed
+       * stale and the mask/backdrop sampled one texel (the app drawer stayed black). Fall back to the
+       * RECT image's size on the same unit: same storage, the rewrite only needs the dimensions.
+       */
+      struct gl_texture_object *r0 = ctx->Texture.Unit[unit].CurrentTex[TEXTURE_RECT_INDEX];
+      struct gl_texture_image *rimg = r0 ? r0->Image[0][r0->Attrib.BaseLevel] : NULL;
+
+      if (rimg && rimg->Width && rimg->Height) {
+         *w = rimg->Width;
+         *h = rimg->Height;
+         { static unsigned fromrect; if (fromrect < 8) { fromrect++; fprintf(stderr, "sweetgl: rect unit %u %ux%u from the RECTANGLE image (2D slot empty)\n", unit, *w, *h); } }
+         return 1;
+      }
+   }
+   if (!img0 || !img0->Width || !img0->Height) {
       /* diagnostic: a texture left on the RECTANGLE target while the rewritten shader samples 2D would read the default texture (GAP) */
       static int nr;
       struct gl_texture_object *r = ctx->Texture.Unit[unit].CurrentTex[TEXTURE_RECT_INDEX];
       if (r && r->Name && nr < 8) { nr++; fprintf(stderr, "sweetgl: GAP rect unit %u: no 2D texture, RECT target holds tex %u (shader samples 2D)\n", unit, r->Name); }
+      if (nr < 8) {   /* 2026-12-07: unit 1 is the one CA's backdrop/mask program samples; say what is there */
+         struct gl_texture_object *t2 = ctx->Texture.Unit[unit].CurrentTex[TEXTURE_2D_INDEX];
+         struct gl_texture_object *tr = ctx->Texture.Unit[unit].CurrentTex[TEXTURE_RECT_INDEX];
+         struct gl_texture_image *i2 = t2 ? t2->Image[0][t2->Attrib.BaseLevel] : NULL;
+         struct gl_texture_image *ir = tr ? tr->Image[0][tr->Attrib.BaseLevel] : NULL;
+
+         fprintf(stderr, "sweetgl: rect unit %u detail: 2D obj %p tex %u img %p %ux%u | RECT obj %p tex %u img %p %ux%u\n",
+             unit, (void *)t2, t2 ? t2->Name : 0, (void *)i2, i2 ? i2->Width : 0, i2 ? i2->Height : 0,
+             (void *)tr, tr ? tr->Name : 0, (void *)ir, ir ? ir->Width : 0, ir ? ir->Height : 0);
+      }
       if (nr < 40) {   /* where is the texture then: every non-default binding of units 0..7 */
          char b[512]; int o = 0;
          nr++;
@@ -1153,16 +1215,24 @@ void sweet_mesa_note_draw(void)
 #define PT_MAX 4
 /* src: our own reference to the display surface's resource (run e4f: the import cache (32 entries, LRU) evicted the display surfaces once
  * CA had imported enough textures; the refresh looked them up there, found nothing and stopped after 57 blits: the panel froze) */
-static struct { uint32_t disp, sw, sh, idle; uint64_t wmark; IOSurfaceRef surf; struct pipe_resource *res, *src; } pt[PT_MAX];   /* idle: flushes since its last blit */
+/* used: pt_seq when the pair was last asked for or last drawn (eviction picks the smallest); quiet: flushes since CA last wrote the source */
+static struct { uint32_t disp, sw, sh, idle, defer, quiet; uint64_t wmark, used; IOSurfaceRef surf; struct pipe_resource *res, *src; } pt[PT_MAX];   /* idle: flushes since its last blit; defer: blit at the next flush */
+static uint64_t pt_seq;
+/* a twin whose source CA has not written for this many flushes is up to date already (its last blit followed the last write): the
+ * periodic refresh skips it, so stale pairs of surfaces CA no longer presents cost no GPU time */
+#define PT_QUIET_MAX 120
 /* cheetah build only (tools/mesa-csf/pan_writer_probe.c): 1 = the context has an unsubmitted write to the BO behind res, 0 = none, -1 = unknown */
 extern int sweet_pan_bo_written(struct pipe_context *pipe, struct pipe_resource *res) __attribute__((weak));
 /* cheetah build only (sweet_drm_csf.c): GPU writes submitted to an imported surface so far */
 extern uint64_t sweet_drm_csf_surface_wmark(uint32_t id) __attribute__((weak));
 static int pt_state;   /* 0 not set up, 1 on, -1 off */
-static uint32_t pt_conn, pt_sw, pt_sh, pt_lw, pt_lh, pt_next_evict;
+static uint32_t pt_conn, pt_sw, pt_sh, pt_lw, pt_lh;
 /* direct mode (SWEETGL_PANELTWIN=2, stage e5): the "twin" is the panel surface itself (kernel 0427 selector 120 out[8]; SweetMaliCSF maps it
  * without cache operations): the GPU scales CA's frame straight into the panel memory and the kernel copies nothing */
 static int pt_direct;
+static int pt_always;   /* SWEETGL_TWINALWAYS=1: re-scale every twin at every flush (diagnostic) */
+static int pt_finish_before;   /* SWEETGL_TWINFINISH=1: wait for the GPU before the twin blit (ordering diagnostic) */
+static int pt_defer;   /* SWEETGL_TWINDEFER=1: blit a twin at the NEXT flush, when the frame's draws are surely complete */
 static uint32_t pt_panel_id;
 static int32_t pt_panx, pt_pany;
 static struct pipe_resource *pt_panel;
@@ -1221,6 +1291,9 @@ static int pt_setup(void)
          }
       }
    }
+   pt_always = getenv("SWEETGL_TWINALWAYS") && getenv("SWEETGL_TWINALWAYS")[0] == '1';
+   pt_finish_before = getenv("SWEETGL_TWINFINISH") && getenv("SWEETGL_TWINFINISH")[0] == '1';
+   pt_defer = getenv("SWEETGL_TWINDEFER") && getenv("SWEETGL_TWINDEFER")[0] == '1';
    fprintf(stderr, "sweetgl: panel twin ON: panel %llux%llu, logical %llux%llu, twin %ux%u at %lld,%lld\n", (unsigned long long)out[0],
            (unsigned long long)out[1], (unsigned long long)out[2], (unsigned long long)out[3], pt_sw, pt_sh, (long long)out[6], (long long)out[7]);
    return 0;
@@ -1232,13 +1305,24 @@ static struct pipe_resource *pt_twin(const struct cent *de)
    uint32_t disp = de->id;
    int slot = -1;
    for (int i = 0; i < PT_MAX; i++) {
-      if (pt[i].res && pt[i].disp == disp)
+      if (pt[i].res && pt[i].disp == disp) {
+         pt[i].used = ++pt_seq;
          return pt[i].res;
+      }
       if (!pt[i].res && slot < 0)
          slot = i;
    }
-   if (slot < 0) {   /* full (CA re-created its display surfaces): drop the oldest pair, kernel first */
-      slot = (int)(pt_next_evict++ % PT_MAX);
+   if (slot < 0) {
+      /*
+       * Full (CA re-created its display surfaces): drop the least recently used pair, kernel first. Round-robin eviction (until 2026-12-16)
+       * dropped the pair of the surface on the panel after Safari video playback had cycled extra display surfaces through the slots;
+       * the kernel then fell back to its CPU scaling copy (user: whole screen blurry, more tearing, sharp again much later).
+       */
+      slot = 0;
+      for (int i = 1; i < PT_MAX; i++) {
+         if (pt[i].used < pt[slot].used)
+            slot = i;
+      }
       uint64_t in[2] = { pt[slot].disp, 0 };
       (void)pt_call(pt_conn, 121, in, 2, NULL, 0, NULL, NULL, NULL, NULL);
       pipe_resource_reference(&pt[slot].res, NULL);
@@ -1261,6 +1345,7 @@ static struct pipe_resource *pt_twin(const struct cent *de)
       pt[slot].sw = de->w;
       pt[slot].sh = de->h;
       pipe_resource_reference(&pt[slot].src, de->res);
+      pt[slot].used = ++pt_seq;
       fprintf(stderr, "sweetgl: panel twin: display surface %u -> panel %u (direct)\n", disp, pt_panel_id);
       return pt[slot].res;
    }
@@ -1309,6 +1394,7 @@ static struct pipe_resource *pt_twin(const struct cent *de)
    pt[slot].sw = de->w;
    pt[slot].sh = de->h;
    pipe_resource_reference(&pt[slot].src, de->res);
+   pt[slot].used = ++pt_seq;
    fprintf(stderr, "sweetgl: panel twin: display surface %u -> twin %u (%ux%u bpr %u)\n", disp, ss.id, pt_sw, pt_sh, ss.bytes_per_row);
    return res;
 }
@@ -1357,6 +1443,18 @@ int sweet_mesa_panel_twin(void)
    }
    if (e->w == pt_lw && e->h == pt_lh)
       (void)pt_twin(e);   /* a full-screen display surface gets its twin (created and registered once) */
+   /*
+    * 2026-12-15 (kernel runs bl1-bl9, brightness work): at start backboardd drew into a SpringBoard full-screen surface (53) after
+    * attaching its own display surfaces 2 and 4, so the first twin went to 53, the kernel refused it (patch 0443) and 2/4 never got
+    * a twin, because CA attaches its display surfaces only in the first frames: the panel showed the CPU-scaled image (blurry) and
+    * the tear-free twin copy never ran. After a refusal, every other display candidate of the logical size is tried once.
+    */
+   if (e->rt == 2)
+      for (int i = 0; i < CACHE_N; i++)
+         if (&cache[i] != e && cache[i].res && is_display_ent(&cache[i]) && cache[i].w == pt_lw && cache[i].h == pt_lh) {
+            fprintf(stderr, "sweetgl: panel twin: surface %u refused, trying display candidate %u\n", e->id, cache[i].id);
+            (void)pt_twin(&cache[i]);
+         }
    return pt_refresh();
 }
 
@@ -1370,6 +1468,16 @@ static int pt_refresh(void)
 {
    GET_CURRENT_CONTEXT(ctx);
    int n = 0;
+
+   /*
+    * Diagnostic (2026-12-07): the folder animation and the App Library scroll show a black band that moves
+    * out - the twin blit reads a display surface whose draws have not completed (the render/copy ordering
+    * race between CA's frame and our blit). SWEETGL_TWINFINISH=1 waits for the GPU before blitting; if the
+    * band goes away, the fix is an explicit fence instead of the (slow) full finish.
+    */
+   if (pt_finish_before && ctx != NULL && ctx->pipe != NULL) {
+      st_finish(ctx);
+   }
    for (int j = 0; j < PT_MAX; j++) {
       if (!pt[j].res || !pt[j].src)
          continue;
@@ -1389,11 +1497,28 @@ static int pt_refresh(void)
             w = 1;
          }
       }
-      if (pt_direct) {
+      if (w == 1) {
+         pt[j].quiet = 0;
+         pt[j].used = ++pt_seq;
+      } else if (pt[j].quiet < PT_QUIET_MAX) {
+         pt[j].quiet++;
+      } else if (!pt_always && !pt[j].defer && w == 0) {
+         continue;   /* not written for PT_QUIET_MAX flushes: its twin already holds the last frame */
+      }
+      if (pt_defer) {
+         if (!pt[j].defer) {
+            if (w == 1 || pt_always || ++pt[j].idle >= 3) {
+               pt[j].defer = 1;	/* this frame is still being drawn: blit it at the next flush */
+               pt[j].idle = 0;
+            }
+            continue;
+         }
+         pt[j].defer = 0;		/* the previous frame's draws have completed by now */
+      } else if (pt_direct) {
          /* the panel shows whatever is blitted last: only the frame CA drew now, never an older buffer (no periodic refresh), one per flush */
          if (w != 1 || n > 0)
             continue;
-      } else if (w == 0 && ++pt[j].idle < 3) {
+      } else if (!pt_always && w == 0 && ++pt[j].idle < 3) {
          continue;
       }
       pt[j].idle = 0;

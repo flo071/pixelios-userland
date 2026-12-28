@@ -97,7 +97,7 @@ static mach_port_t (*pIOServiceGetMatchingService)(mach_port_t, const void *);
 static kern_return_t (*pIOServiceOpen)(mach_port_t, mach_port_t, uint32_t, io_connect_t *);
 static kern_return_t (*pIOConnectCallMethod)(io_connect_t, uint32_t, const uint64_t *, uint32_t, const void *, size_t, uint64_t *, uint32_t *, void *, size_t *);
 static kern_return_t (*pIOConnectMapMemory64)(io_connect_t, uint32_t, mach_port_t, uint64_t *, uint64_t *, uint32_t);
-static kern_return_t (*pIOConnectUnmapMemory64)(io_connect_t, uint32_t, mach_port_t, uint64_t);
+static kern_return_t (*pIOConnectUnmapMemory64)(io_connect_t, uint32_t, mach_port_t, uint64_t, uint64_t);
 
 struct sweet_csf_info {	/* bsd/dev/sweet_mali_csf.h (patch 0425) */
 	uint32_t gpu_id, csf_id, l2_features, core_features, tiler_features, mem_features, mmu_features, as_present;
@@ -106,31 +106,105 @@ struct sweet_csf_info {	/* bsd/dev/sweet_mali_csf.h (patch 0425) */
 	uint32_t coherency_features, gpu_features;
 	uint32_t iface_version, group_num, cs_per_group, cs_regs, cs_scoreboards, cs_features;
 	uint64_t timestamp_freq;
+	uint32_t panel_surface_id;	/* patch 0460: the framebuffer's panel surface (fSurface), 0 if none */
 };
 
 #define MAX_BO		4096
 #define MAX_SYNC	4096
 #define MAX_GRP		8
+#define MAX_QUEUE	3	/* PanVK subqueues: vertex/tiler, fragment, compute (kernel CORE_CS_MAX/CSF_MAX_QUEUES) */
 #define MAX_HEAP	8
 #define HEAP_VA		0x800000000000ull	/* above Mesa's user half (panthor_kmod_dev_query_user_va_range) */
 #define HEAP_STRIDE	0x100000000ull
 #define MAP_OPTS	0x401u			/* kIOMapAnywhere | kIOMapWriteCombineCache */
+#define MAP_OPTS_FIXED	0x20000400u		/* kIOMapOverwrite | kIOMapWriteCombineCache: map at the address we pass */
 
 static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
 static io_connect_t conn;
 static int dev_fd = -1;
 static struct sweet_csf_info info;
-static struct { uint64_t size; void *cpu; uint32_t surf, fgrp; uint64_t fseq, wmark; } bo[MAX_BO + 1];   /* wmark: GPU writes submitted (dma-buf IMPORT with WRITE) */
+static struct { uint64_t size, mapsz; void *cpu; uint32_t surf, fgrp, fcs; uint64_t fseq, wmark; } bo[MAX_BO + 1];
+/* Our own CPU-mapping arena. IOKit's kIOMapAnywhere allocator hands two live BOs the same user address (it does
+ * not see the mmap arena and vice versa), so the shim picks the address itself: a monotonic range above the app's
+ * mappings (load ~0x100000000, shared cache ~0x1xx000000), probed with mmap before it is handed to IOKit. */
+#define BO_VA_BASE	0x600000000ull
+static uint64_t bo_va_next = BO_VA_BASE;
+/* Freed mapping ranges, reused newest-first (PanVK frees and re-allocates the per-command-buffer chunk BOs every
+ * frame, ~328 KB/frame in the 1440x3120 panel path; a monotonic arena grew past 160 MB and died with EXC_GUARD). */
+#define BO_FREE_MAX	512
+static struct { uint64_t addr, size; } bo_free[BO_FREE_MAX];
+static unsigned bo_free_n;
+
+/* lk held: a range that is free in the mmap arena (IOKit no longer maps it) and big enough, or 0 */
+static uint64_t bo_free_take(uint64_t need)
+{
+	for (unsigned i = bo_free_n; i > 0; i--) {
+		unsigned k = i - 1;
+		uint64_t addr = bo_free[k].addr, size = bo_free[k].size;
+		void *probe;
+
+		if (size < need) {
+			continue;
+		}
+		probe = mmap((void *)(uintptr_t)addr, (size_t)need, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
+		if (probe == MAP_FAILED) {
+			continue;
+		}
+		if ((uint64_t)(uintptr_t)probe != addr) {	/* something else took it: drop the entry */
+			munmap(probe, (size_t)need);
+			bo_free[k] = bo_free[bo_free_n - 1];
+			bo_free_n--;
+			continue;
+		}
+		munmap(probe, (size_t)need);
+		if (size - need >= 0x10000) {			/* keep the remainder */
+			bo_free[k].addr = addr + need;
+			bo_free[k].size = size - need;
+		} else {
+			bo_free[k] = bo_free[bo_free_n - 1];
+			bo_free_n--;
+		}
+		return addr;
+	}
+	return 0;
+}
+
+/* lk held */
+static void bo_free_put(uint64_t addr, uint64_t size)
+{
+	if (addr == 0 || size == 0) {
+		return;
+	}
+	if (bo_free_n == BO_FREE_MAX) {
+		bo_free[0] = bo_free[bo_free_n - 1];	/* drop the oldest */
+		bo_free_n--;
+	}
+	bo_free[bo_free_n].addr = addr;
+	bo_free[bo_free_n].size = size;
+	bo_free_n++;
+}   /* wmark: GPU writes submitted (dma-buf IMPORT with WRITE) */
 /* surf: IOSurface id of an import (selector 11), else 0. fgrp/fseq: the BO's implicit fence (the dma-buf reservation of Linux), set by
  * DMA_BUF_IOCTL_IMPORT_SYNC_FILE on a prime fd of it; fgrp 0 = none */
 #define MAX_SFD	32
 static struct { int fd; uint32_t id; uint64_t size; } sfd[MAX_SFD];	/* registered stand-in fds; fd 0 = free (never a stand-in) */
-static struct { int used; uint32_t grp; uint64_t seq, pend_val, val; } so[MAX_SYNC + 1];	/* grp 0 = nothing pending */
-static struct { int used; uint64_t last_seq; } grp[MAX_GRP + 1];
+/*
+ * grp 0 = nothing pending. xp[]: earlier pending signals of OTHER queues on the same syncobj that must also land before it
+ * counts as reached (a DRM timeline point waits for its whole fence chain). PanVK signals one queue syncobj from all three
+ * subqueues per submit (points 1, 2, 3) and waits for the last point; keeping only the last (group, queue, seqno) made
+ * vkQueueWaitIdle return when the compute subqueue was done while the fragment subqueue still ran, sweet_vk reset its
+ * command pool, PanVK rewrote the stream the GPU was executing, and the subqueues' progress counters stopped matching
+ * (FitnessWidget hang: fragment waited for compute > 8 with compute at 7; kernel repo log cycle-20261217T104438Z).
+ * vdef: the value the main signal reached while xp[] entries were still pending.
+ */
+#define SO_XP 4
+static struct { int used; uint32_t grp, cs; uint64_t seq, pend_val, val, vdef; unsigned xn; struct { uint32_t grp, cs; uint64_t seq; } xp[SO_XP]; } so[MAX_SYNC + 1];
+static struct { int used; uint32_t nq; uint64_t last_seq[MAX_QUEUE]; } grp[MAX_GRP + 1];
 static struct { int used; uint32_t bo; uint64_t va, size; } heap[MAX_HEAP + 1];
 
 static int fail(int e) { errno = e; return -1; }
 
+__attribute__((visibility("default"))) uint64_t sweet_drm_csf_arena_used(void) { return bo_va_next - BO_VA_BASE; }
+uint32_t sweet_drm_csf_panel_id(void) { return info.panel_surface_id; }	/* patch 0460: framebuffer panel surface */
 int sweet_drm_csf_log(const char *line, size_t n);	/* for the test: its result lines through the same path as the trace */
 static int dbg_klog(const char *b, size_t n);
 int sweet_drm_csf_log(const char *line, size_t n) { return dbg_klog(line, n); }
@@ -185,6 +259,11 @@ static void stats_note(uint32_t sel, uint64_t ns)
 	st_t0 = t;
 }
 
+/* long-wait witness (2026-12-26): time spent inside selector 8 and its last results, read by so_wait_point */
+static uint64_t w8_ns, w8_calls;
+static uint32_t w8_last_kr, w8_last_g, w8_last_cs;
+static uint64_t w8_last_seq, w8_last_to;
+
 static kern_return_t call(uint32_t sel, const uint64_t *in, uint32_t nin, uint64_t *out, uint32_t nout)
 {
 	static unsigned traced;
@@ -211,6 +290,39 @@ static kern_return_t call(uint32_t sel, const uint64_t *in, uint32_t nin, uint64
 	}
 	if (tr)
 		trc("sweet_drm_csf: call sel %u -> %#x\n", sel, kr);
+	return kr;
+}
+
+static kern_return_t call8(const uint64_t *in);
+/* a blocking CPU wait outside so_wait_point (10 s timeout); logs when it took over 1 s (long-wait witness) */
+static kern_return_t call8_block(const char *where, const uint64_t *in)
+{
+	static unsigned n;
+	uint64_t t0 = now_ns();
+	kern_return_t kr = call8(in);
+	uint64_t ns = now_ns() - t0;
+
+	if (ns >= 1000000000ull && n < 20) {
+		n++;
+		dbg("sweet_drm_csf: [%d %s] long wait %s: grp %llu cs %llu seq %llu took %llu ms -> %#x\n", (int)getpid(), getprogname(), where,
+		    (unsigned long long)in[0], (unsigned long long)in[3], (unsigned long long)in[1], (unsigned long long)(ns / 1000000), (uint32_t)kr);
+	}
+	return kr;
+}
+
+/* selector 8 with the long-wait witness's bookkeeping */
+static kern_return_t call8(const uint64_t *in)
+{
+	uint64_t t0 = now_ns();
+	kern_return_t kr = call(8, in, 4, NULL, 0);
+
+	w8_ns += now_ns() - t0;
+	w8_calls++;
+	w8_last_kr = (uint32_t)kr;
+	w8_last_g = (uint32_t)in[0];
+	w8_last_seq = in[1];
+	w8_last_to = in[2];
+	w8_last_cs = (uint32_t)in[3];
 	return kr;
 }
 
@@ -242,7 +354,7 @@ static int open_client(void)
 	pIOConnectCallMethod = (kern_return_t (*)(io_connect_t, uint32_t, const uint64_t *, uint32_t, const void *, size_t, uint64_t *, uint32_t *, void *, size_t *))
 	    dlsym(k, "IOConnectCallMethod");
 	pIOConnectMapMemory64 = (kern_return_t (*)(io_connect_t, uint32_t, mach_port_t, uint64_t *, uint64_t *, uint32_t))dlsym(k, "IOConnectMapMemory64");
-	pIOConnectUnmapMemory64 = (kern_return_t (*)(io_connect_t, uint32_t, mach_port_t, uint64_t))dlsym(k, "IOConnectUnmapMemory64");
+	pIOConnectUnmapMemory64 = (kern_return_t (*)(io_connect_t, uint32_t, mach_port_t, uint64_t, uint64_t))dlsym(k, "IOConnectUnmapMemory64");
 	if (!pIOServiceMatching || !pIOServiceGetMatchingService || !pIOServiceOpen || !pIOConnectCallMethod || !pIOConnectMapMemory64 || !pIOConnectUnmapMemory64)
 		return fail(ENODEV);
 	svc = pIOServiceGetMatchingService(0, pIOServiceMatching("SweetMaliCSF"));
@@ -253,6 +365,20 @@ static int open_client(void)
 
 		if (pIOConnectCallMethod(conn, 0, NULL, 0, NULL, 0, NULL, NULL, &info, &sz))
 			return fail(ENODEV);
+		/* M4b-2 probe: the panel surface the framebuffer scans out, and its geometry through the import path. */
+		if (info.panel_surface_id) {
+			uint64_t in = info.panel_surface_id, out[6] = { 0 };
+
+			dbg("sweet_drm_csf: panel surface id %u\n", info.panel_surface_id);
+			if (call(11, &in, 1, out, 6) == 0)
+				dbg("sweet_drm_csf: panel surface %u: bo %llu len %#llx bpr %llu %llux%llu fmt %#llx\n", info.panel_surface_id,
+				    (unsigned long long)out[0], (unsigned long long)out[1], (unsigned long long)out[2], (unsigned long long)out[3],
+				    (unsigned long long)out[4], (unsigned long long)out[5]);
+			else
+				dbg("sweet_drm_csf: panel surface %u import refused\n", info.panel_surface_id);
+		} else {
+			dbg("sweet_drm_csf: no panel surface id in the CSF query\n");
+		}
 	}
 	return 0;
 }
@@ -272,19 +398,100 @@ int sweet_drm_csf_open(void)
 }
 
 /* ---- syncobjs ---- */
-static void so_poll(uint32_t h, uint64_t timeout_us)
+/* 0 = signalled, 1 = still pending (poll again), -1 = the kernel refused the (group, queue, seqno) */
+static void mq_sync_dump(const char *why);
+static int so_xpoll(uint32_t h, uint64_t timeout_us)	/* poll the extra pending signals; returns how many are still pending */
 {
-	uint64_t in[3];
+	unsigned k = 0;
 
-	if (!so[h].grp)
-		return;
-	in[0] = so[h].grp;
-	in[1] = so[h].seq;
-	in[2] = timeout_us;
-	if (call(8, in, 3, NULL, 0) == 0) {
-		so[h].val = so[h].pend_val;
-		so[h].grp = 0;
+	for (unsigned i = 0; i < so[h].xn; i++) {
+		uint64_t in[4] = { so[h].xp[i].grp, so[h].xp[i].seq, k == 0 ? timeout_us : 0, so[h].xp[i].cs };
+		kern_return_t kr = call8(in);
+
+		if ((uint32_t)kr == 0xe00002d6u)
+			so[h].xp[k++] = so[h].xp[i];	/* still running: keep (an unknown seqno counts as long done) */
 	}
+	so[h].xn = k;
+	return (int)k;
+}
+
+/* queue an extra pending signal; with the list full the oldest is waited for on the CPU first */
+static void so_xpush(uint32_t h, uint32_t g, uint32_t cs, uint64_t seq)
+{
+	if (so[h].xn == SO_XP) {
+		uint64_t in[4] = { so[h].xp[0].grp, so[h].xp[0].seq, 10000000, so[h].xp[0].cs };
+
+		(void)call8_block("xpush (pending list full)", in);
+		memmove(&so[h].xp[0], &so[h].xp[1], sizeof(so[h].xp[0]) * (SO_XP - 1));
+		so[h].xn--;
+	}
+	so[h].xp[so[h].xn].grp = g;
+	so[h].xp[so[h].xn].cs = cs;
+	so[h].xp[so[h].xn].seq = seq;
+	so[h].xn++;
+}
+
+static __thread int so_unlock_ok;	/* set by drmSyncobjWait / TimelineWait: so_poll may drop lk for the kernel wait */
+
+static int so_poll(uint32_t h, uint64_t timeout_us)
+{
+	uint64_t in[4];
+	kern_return_t kr = 0;
+	int xpending = so[h].xn ? so_xpoll(h, timeout_us) : 0;
+
+	if (so[h].grp) {
+		in[0] = so[h].grp;
+		in[1] = so[h].seq;
+		in[2] = xpending ? 0 : timeout_us;
+		in[3] = so[h].cs;
+		if (so_unlock_ok && in[2] != 0) {
+			/*
+			 * drmSyncobjWait / TimelineWait only (2026-12-26): the kernel wait runs without lk, so a second thread (SweetMetal's
+			 * completion queue waiting for a fence) no longer stops the render thread's submits for the whole wait. The syncobj
+			 * may change meanwhile: its result is used only if it still names the same job.
+			 */
+			pthread_mutex_unlock(&lk);
+			kr = call8(in);
+			pthread_mutex_lock(&lk);
+			if (!so[h].used || so[h].grp != (uint32_t)in[0] || so[h].seq != in[1] || so[h].cs != (uint32_t)in[3])
+				return (so[h].grp || so[h].xn) ? 1 : 0;
+		} else {
+			kr = call8(in);
+		}
+		if (kr == 0) {
+			if (xpending) {
+				if (so[h].pend_val > so[h].vdef)
+					so[h].vdef = so[h].pend_val;
+			} else {
+				so[h].val = so[h].pend_val;
+			}
+			so[h].grp = 0;
+		} else if ((uint32_t)kr != 0xe00002d6u) {
+			return -1;	/* EINVAL: no job with that seqno on that queue, polling cannot help */
+		}
+	}
+	if (!xpending && so[h].vdef) {
+		if (so[h].vdef > so[h].val)
+			so[h].val = so[h].vdef;
+		so[h].vdef = 0;
+	}
+	if (!so[h].grp && !xpending)
+		return 0;
+	{	/* kIOReturnTimeout: the job has not landed yet */
+		static uint64_t key, since;
+		static int dumped;
+		uint64_t k = ((uint64_t)so[h].grp << 56) | ((uint64_t)so[h].cs << 48) | so[h].seq, t = now_ns();
+
+		if (k != key) {
+			key = k;
+			since = t;
+			dumped = 0;
+		} else if (!dumped && t - since > 3000000000ull) {
+			dumped = 1;
+			mq_sync_dump("job pending over 3 s");
+		}
+	}
+	return 1;
 }
 
 /*
@@ -302,24 +509,67 @@ static int so_available(uint32_t h, uint64_t point)
 	return fail(ETIME);
 }
 
+static void mq_sync_dump(const char *why);
+/*
+ * Long-wait witness (2026-12-26, run cycle-20261226T213914Z: backboardd stood ~10 s twice in so_wait_point with no kernel stall
+ * line): a CPU wait over 1 s logs how long of it was spent inside the kernel's wait (selector 8), how many polls it took and the
+ * last poll's result, so a GPU job that runs long (kernel time ~ wall time) and a poll that returns at once (spinning) can be told apart.
+ */
+static void so_wait_witness(const char *how, uint32_t h, uint64_t point, uint64_t t0, uint64_t ns0, uint64_t calls0)
+{
+	static unsigned n;
+	uint64_t wall = now_ns() - t0;
+
+	if (wall < 1000000000ull || n >= 40)
+		return;
+	n++;
+	dbg("sweet_drm_csf: [%d %s] long wait %s: so %u point %llu after %llu ms, %llu ms in the kernel wait over %llu polls; val %llu "
+	    "pending grp %u cs %u seq %llu -> %llu, xn %u; last poll grp %u cs %u seq %llu timeout %llu us -> %#x\n", (int)getpid(), getprogname(),
+	    how, h, (unsigned long long)point, (unsigned long long)(wall / 1000000), (unsigned long long)((w8_ns - ns0) / 1000000),
+	    (unsigned long long)(w8_calls - calls0), (unsigned long long)so[h].val, so[h].grp, so[h].cs, (unsigned long long)so[h].seq,
+	    (unsigned long long)so[h].pend_val, so[h].xn, w8_last_g, w8_last_cs, (unsigned long long)w8_last_seq,
+	    (unsigned long long)w8_last_to, w8_last_kr);
+}
+
+static int so_wait_point_inner(uint32_t h, uint64_t point, uint64_t abs_ns);
 static int so_wait_point(uint32_t h, uint64_t point, uint64_t abs_ns)
 {
+	uint64_t t0 = now_ns(), ns0 = w8_ns, calls0 = w8_calls;
+	int r = so_wait_point_inner(h, point, abs_ns);
+
+	so_wait_witness(r == 0 ? "done" : "FAILED", h, point, t0, ns0, calls0);
+	return r;
+}
+
+static int so_wait_point_inner(uint32_t h, uint64_t point, uint64_t abs_ns)
+{
+	uint64_t t0 = now_ns();
+	int dumped = 0;
+
 	for (;;) {
 		uint64_t t = now_ns(), us;
 
 		if (h == 0 || h > MAX_SYNC || !so[h].used)
 			return fail(EINVAL);
-		if (so[h].val >= point && !(so[h].grp && so[h].pend_val <= so[h].val))
+		if (so[h].val >= point && !so[h].xn && !(so[h].grp && so[h].pend_val <= so[h].val))
 			return 0;
-		if (!so[h].grp)
+		if (!so[h].grp && !so[h].xn)
 			return fail(ETIME);	/* nothing pending that could reach the point */
 		us = abs_ns > t ? (abs_ns - t) / 1000 : 0;
-		trc("sweet_drm_csf: wait so %u point %llu val %llu pending grp %u seq %llu -> %llu, poll %llu us\n", h, (unsigned long long)point,
-		    (unsigned long long)so[h].val, so[h].grp, (unsigned long long)so[h].seq, (unsigned long long)so[h].pend_val,
+		trc("sweet_drm_csf: wait so %u point %llu val %llu pending grp %u cs %u seq %llu -> %llu, poll %llu us\n", h, (unsigned long long)point,
+		    (unsigned long long)so[h].val, so[h].grp, so[h].cs, (unsigned long long)so[h].seq, (unsigned long long)so[h].pend_val,
 		    (unsigned long long)(us > 1000000 ? 1000000 : us));
-		so_poll(h, us > 1000000 ? 1000000 : us);
-		if (so[h].val >= point)
+		if (so_poll(h, us > 1000000 ? 1000000 : us) < 0) {
+			dbg("sweet_drm_csf: wait so %u point %llu: kernel refused grp %u cs %u seq %llu\n", h, (unsigned long long)point,
+			    so[h].grp, so[h].cs, (unsigned long long)so[h].seq);
+			return fail(EINVAL);
+		}
+		if (so[h].val >= point && !so[h].xn)
 			return 0;
+		if (!dumped && now_ns() - t0 > 3000000000ull) {
+			dumped = 1;
+			mq_sync_dump("CPU wait over 3 s");
+		}
 		if (now_ns() >= abs_ns)
 			return fail(ETIME);
 	}
@@ -358,8 +608,10 @@ int drmSyncobjWait(int fd, uint32_t *handles, unsigned n, int64_t timeout_nsec, 
 	    (unsigned long long)now_ns(), flags);
 	for (unsigned i = 0; i < n; i++) {
 		pthread_mutex_lock(&lk);
+		so_unlock_ok = 1;
 		int r = (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE) ? so_available(handles[i], 1) :
 		    so_wait_point(handles[i], 1, (uint64_t)timeout_nsec);
+		so_unlock_ok = 0;
 		pthread_mutex_unlock(&lk);
 		if (r == 0 && !(flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL)) {
 			if (first)
@@ -381,8 +633,10 @@ int drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points, unsigned
 	    (unsigned long long)(n && points ? points[0] : 0), (long long)timeout_nsec, (unsigned long long)now_ns(), flags);
 	for (unsigned i = 0; i < n; i++) {
 		pthread_mutex_lock(&lk);
+		so_unlock_ok = 1;
 		int r = (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE) ? so_available(handles[i], points ? points[i] : 1) :
 		    so_wait_point(handles[i], points ? points[i] : 1, (uint64_t)timeout_nsec);
+		so_unlock_ok = 0;
 		pthread_mutex_unlock(&lk);
 		if (r == 0 && !(flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL)) {
 			if (first)
@@ -404,6 +658,8 @@ int drmSyncobjReset(int fd, const uint32_t *handles, uint32_t n)
 		if (handles[i] && handles[i] <= MAX_SYNC) {
 			so[handles[i]].val = 0;
 			so[handles[i]].grp = 0;
+			so[handles[i]].xn = 0;
+			so[handles[i]].vdef = 0;
 		}
 	return 0;
 }
@@ -415,6 +671,7 @@ int drmSyncobjSignal(int fd, const uint32_t *handles, uint32_t n)
 		if (handles[i] && handles[i] <= MAX_SYNC) {
 			so[handles[i]].val = so[handles[i]].val ? so[handles[i]].val : 1;
 			so[handles[i]].grp = 0;
+			so[handles[i]].xn = 0;
 		}
 	return 0;
 }
@@ -440,7 +697,10 @@ int drmSyncobjQuery2(int fd, uint32_t *handles, uint64_t *points, uint32_t n, ui
 			pthread_mutex_unlock(&lk);
 			return fail(EINVAL);
 		}
-		so_poll(handles[i], 0);
+		if (so_poll(handles[i], 0) < 0) {
+			pthread_mutex_unlock(&lk);
+			return fail(EINVAL);
+		}
 		points[i] = so[handles[i]].val;
 	}
 	pthread_mutex_unlock(&lk);
@@ -460,12 +720,24 @@ int drmSyncobjTransfer(int fd, uint32_t dst, uint64_t dst_point, uint32_t src, u
 	if (!dst || dst > MAX_SYNC || !src || src > MAX_SYNC)
 		return fail(EINVAL);
 	pthread_mutex_lock(&lk);
-	trc("sweet_drm_csf: transfer so %u p%llu -> so %u p%llu: src val %llu pending grp %u seq %llu -> %llu\n", src, (unsigned long long)src_point,
-	    dst, (unsigned long long)dst_point, (unsigned long long)so[src].val, so[src].grp, (unsigned long long)so[src].seq,
+	trc("sweet_drm_csf: transfer so %u p%llu -> so %u p%llu: src val %llu pending grp %u cs %u seq %llu -> %llu\n", src, (unsigned long long)src_point,
+	    dst, (unsigned long long)dst_point, (unsigned long long)so[src].val, so[src].grp, so[src].cs, (unsigned long long)so[src].seq,
 	    (unsigned long long)so[src].pend_val);
-	if (so[src].grp) {
-		so[dst].grp = so[src].grp;
-		so[dst].seq = so[src].seq;
+	if (so[src].grp || so[src].xn) {
+		/* the whole chain moves: dst is reached when every pending signal of src has landed */
+		memcpy(so[dst].xp, so[src].xp, sizeof(so[dst].xp));
+		so[dst].xn = so[src].xn;
+		so[dst].vdef = 0;
+		if (so[src].grp) {
+			so[dst].grp = so[src].grp;
+			so[dst].cs = so[src].cs;
+			so[dst].seq = so[src].seq;
+		} else {	/* main already landed: the newest extra carries dst's point */
+			so[dst].xn--;
+			so[dst].grp = so[dst].xp[so[dst].xn].grp;
+			so[dst].cs = so[dst].xp[so[dst].xn].cs;
+			so[dst].seq = so[dst].xp[so[dst].xn].seq;
+		}
 		so[dst].pend_val = dst_point ? dst_point : 1;
 	} else {
 		uint64_t v = dst_point ? dst_point : 1;
@@ -475,6 +747,8 @@ int drmSyncobjTransfer(int fd, uint32_t dst, uint64_t dst_point, uint32_t src, u
 		if (v > so[dst].val)
 			so[dst].val = v;
 		so[dst].grp = 0;
+		so[dst].cs = 0;
+		so[dst].xn = 0;
 	}
 	pthread_mutex_unlock(&lk);
 	return 0;
@@ -489,7 +763,7 @@ int drmSyncobjFDToHandle(int fd, int o, uint32_t *h) { (void)fd; (void)o; (void)
  * (pan_fence.c). Without it every fence was NULL and the compute test failed with "export failed" (run 2026-11-26).
  */
 #define MAX_SYNCFILE 64
-static struct { int fd; ino_t ino; uint32_t grp; uint64_t seq; int signaled; } sf[MAX_SYNCFILE];
+static struct { int fd; ino_t ino; uint32_t grp, cs; uint64_t seq; int signaled; } sf[MAX_SYNCFILE];
 static unsigned sf_next;
 
 /* a new stand-in fd: the read end of a pipe (its inode tells a reused fd number apart); *ino its inode. 0 or -1 + errno */
@@ -510,14 +784,15 @@ static int standin_fd(int *out, ino_t *ino)
 	return 0;
 }
 
-/* lk held: record a sync file for (grp, seq); grp 0 = signaled */
-static void sf_record(int fd, ino_t ino, uint32_t g, uint64_t seq)
+/* lk held: record a sync file for (grp, queue, seq); grp 0 = signaled */
+static void sf_record(int fd, ino_t ino, uint32_t g, uint32_t cs, uint64_t seq)
 {
 	unsigned i = sf_next++ % MAX_SYNCFILE;
 
 	sf[i].fd = fd;
 	sf[i].ino = ino;
 	sf[i].grp = g;
+	sf[i].cs = cs;
 	sf[i].seq = seq;
 	sf[i].signaled = !g;
 }
@@ -557,7 +832,7 @@ int drmSyncobjExportSyncFile(int fd, uint32_t h, int *s)
 		return fail(EINVAL);
 	}
 	/* nothing pending: the fence is complete (a never-submitted context counts as idle) */
-	sf_record(nfd, ino, so[h].grp, so[h].seq);
+	sf_record(nfd, ino, so[h].grp, so[h].cs, so[h].seq);
 	trc("sweet_drm_csf: export so %u -> syncfile fd %d grp %u seq %llu\n", h, nfd, so[h].grp, (unsigned long long)so[h].seq);
 	pthread_mutex_unlock(&lk);
 	*s = nfd;
@@ -584,6 +859,7 @@ int drmSyncobjImportSyncFile(int fd, uint32_t h, int s)
 		so[h].grp = 0;
 	} else {
 		so[h].grp = sf[i].grp;
+		so[h].cs = sf[i].cs;
 		so[h].seq = sf[i].seq;
 		so[h].pend_val = 1;
 	}
@@ -659,7 +935,7 @@ static int dmabuf_ioctl(int fd, unsigned long request, void *arg)
 		return fail(EBADF);
 	}
 	if (request == DMA_BUF_IOCTL_EXPORT_SYNC_FILE) {
-		sf_record(nfd, ino, bo[h].fgrp, bo[h].fseq);
+		sf_record(nfd, ino, bo[h].fgrp, bo[h].fcs, bo[h].fseq);
 		((struct dma_buf_export_sync_file *)arg)->fd = nfd;
 		trc("sweet_drm_csf: dma-buf export bo %u -> syncfile fd %d grp %u seq %llu\n", h, nfd, bo[h].fgrp, (unsigned long long)bo[h].fseq);
 		pthread_mutex_unlock(&lk);
@@ -674,13 +950,14 @@ static int dmabuf_ioctl(int fd, unsigned long request, void *arg)
 		bo[h].wmark++;	/* panel twins (eagl_mesa pt_refresh): a submitted GPU write to this surface */
 	if (!sf[i].signaled) {
 		/* one fence per BO: a pending fence of another group is waited for on the CPU before it is replaced (stays correct, rare) */
-		if (bo[h].fgrp && bo[h].fgrp != sf[i].grp) {
-			uint64_t in[3] = { bo[h].fgrp, bo[h].fseq, 10000000 };
+		if (bo[h].fgrp && (bo[h].fgrp != sf[i].grp || bo[h].fcs != sf[i].cs)) {
+			uint64_t in[4] = { bo[h].fgrp, bo[h].fseq, 10000000, bo[h].fcs };
 
-			(void)call(8, in, 3, NULL, 0);
+			(void)call8_block("BO fence replaced", in);
 		}
-		if (bo[h].fgrp != sf[i].grp || sf[i].seq > bo[h].fseq) {
+		if (bo[h].fgrp != sf[i].grp || bo[h].fcs != sf[i].cs || sf[i].seq > bo[h].fseq) {
 			bo[h].fgrp = sf[i].grp;
+			bo[h].fcs = sf[i].cs;
 			bo[h].fseq = sf[i].seq;
 		}
 	}
@@ -788,15 +1065,19 @@ int sweet_drm_csf_idle_report(char *buf, size_t n)
 	if (n)
 		buf[0] = 0;
 	pthread_mutex_lock(&lk);
-	for (uint32_t g = 1; g <= MAX_GRP && o + 40 < n; g++) {
-		uint64_t in[3] = { g, grp[g].last_seq, 0 };
-		kern_return_t kr;
-
-		if (!grp[g].used || !grp[g].last_seq)
+	for (uint32_t g = 1; g <= MAX_GRP && o + 64 < n; g++) {
+		if (!grp[g].used)
 			continue;
-		kr = call(8, in, 3, NULL, 0);
-		o += (size_t)snprintf(buf + o, n - o, "%sg%u seq %llu %s", o ? ", " : "", g, (unsigned long long)grp[g].last_seq,
-		    kr == 0 ? "done" : "PENDING");
+		for (uint32_t cs = 0; cs < MAX_QUEUE && o + 64 < n; cs++) {
+			uint64_t in[4] = { g, grp[g].last_seq[cs], 0, cs };
+			kern_return_t kr;
+
+			if (!grp[g].last_seq[cs])
+				continue;
+			kr = call(8, in, 4, NULL, 0);
+			o += (size_t)snprintf(buf + o, n - o, "%sg%u q%u seq %llu %s", o ? ", " : "", g, cs,
+			    (unsigned long long)grp[g].last_seq[cs], kr == 0 ? "done" : "PENDING");
+		}
 	}
 	pthread_mutex_unlock(&lk);
 	return 0;
@@ -870,14 +1151,33 @@ int drmCloseBufferHandle(int fd, uint32_t h)
 	if (h == 0 || h > MAX_BO)
 		return fail(EINVAL);
 	pthread_mutex_lock(&lk);
-	if (bo[h].cpu) {
-		pIOConnectUnmapMemory64(conn, h, mach_task_self_, (uint64_t)(uintptr_t)bo[h].cpu);
+	{
+		static unsigned nclose;
+
+		if (nclose++ < 2000)
+			dbg("sweet_drm_csf: close bo %u addr %p mapsz %#llx need %#llx\n", h, bo[h].cpu,
+			    (unsigned long long)bo[h].mapsz, (unsigned long long)bo[h].size);
+	}
+	/*
+	 * Do NOT unmap here (M5 experiment): unmapping a fixed-address mapping left the kernel's deallocate
+	 * over a hole (EXC_GUARD at 0x601600000 on CA's 16 KB buffers), even without address reuse and with
+	 * a size guard. Keeping the mapping until the user client closes cannot create a hole; the cost is
+	 * arena growth per ever-mapped BO.
+	 */
+	if (bo[h].cpu && bo[h].size != 0) {
+		static unsigned nkeep;
+
+		if (nkeep++ < 32)
+			dbg("sweet_drm_csf: close bo %u: mapping %p size %#llx kept\n", h, bo[h].cpu,
+			    (unsigned long long)(bo[h].mapsz ? bo[h].mapsz : bo[h].size));
 		bo[h].cpu = NULL;
 	}
 	int r = kr_errno(call(2, &in, 1, NULL, 0));
 	bo[h].size = 0;
+	bo[h].mapsz = 0;
 	bo[h].surf = 0;
 	bo[h].fgrp = 0;
+	bo[h].fcs = 0;
 	pthread_mutex_unlock(&lk);
 	return r ? fail(r) : 0;
 }
@@ -888,14 +1188,90 @@ static void *bo_map_locked(uint32_t h)	/* caller holds lk */
 	uint64_t addr = 0, sz = 0;
 
 	if (!bo[h].cpu) {
-		kern_return_t kr;
+		kern_return_t kr = 1;	/* nonzero = not mapped yet */
+		void *hint = NULL;
 
 		trc("sweet_drm_csf: map bo %u enter\n", h);
-		kr = pIOConnectMapMemory64(conn, h, mach_task_self_, &addr, &sz, MAP_OPTS);
+		/*
+		 * IOKit's kIOMapAnywhere handed a second live BO the address of the first (M4o/M4p: the 0x40000
+		 * readback at the 0x44000 image's base 0x107770000, both live) - the user VA allocator does not see
+		 * the IOKit submap. Pick the address ourselves: take a free range from mmap, give it back, and map
+		 * the BO exactly there (no kIOMapAnywhere => IOKit maps at *inaddr).
+		 */
+		if (bo[h].size >= 0x1000) {
+			uint64_t need = (bo[h].size + 0xFFFFull) & ~0xFFFFull;
+			uint64_t reused = 0;	/* bo_free_take(need) disabled: reuse made CA's close unmap an address twice */
+
+			if (reused != 0) {
+				addr = reused;
+				sz = 0;
+				kr = pIOConnectMapMemory64(conn, h, mach_task_self_, &addr, &sz, MAP_OPTS_FIXED);
+				if (kr != 0 || addr != reused) {
+					if (kr == 0) {
+						pIOConnectUnmapMemory64(conn, h, mach_task_self_, addr, sz);
+					}
+					dbg("sweet_drm_csf: bo %u reuse of %#llx refused (kr %#x, got %#llx)\n", h,
+					    (unsigned long long)reused, (unsigned)kr, (unsigned long long)addr);
+					kr = 1;
+				}
+			}
+			for (unsigned tries = 0; tries < 16 && kr != 0; tries++) {
+				uint64_t want = bo_va_next;
+				void *probe = mmap((void *)(uintptr_t)want, (size_t)need, PROT_NONE,
+				    MAP_ANON | MAP_PRIVATE, -1, 0);
+
+				bo_va_next = want + need + 0x10000ull;
+				if (probe == MAP_FAILED) {
+					continue;
+				}
+				if ((uint64_t)(uintptr_t)probe != want) {	/* the range is taken: move on */
+					munmap(probe, (size_t)need);
+					continue;
+				}
+				munmap(probe, (size_t)need);		/* free it, map the BO exactly there */
+				addr = want;
+				sz = 0;
+				kr = pIOConnectMapMemory64(conn, h, mach_task_self_, &addr, &sz, MAP_OPTS_FIXED);
+				if (kr != 0 || addr != want) {
+					if (kr == 0) {
+						pIOConnectUnmapMemory64(conn, h, mach_task_self_, addr, sz);
+					}
+					dbg("sweet_drm_csf: bo %u at %#llx refused (kr %#x, got %#llx size %#llx)\n", h,
+					    (unsigned long long)want, (unsigned)kr, (unsigned long long)addr, (unsigned long long)sz);
+					kr = 1;
+				}
+			}
+		}
+		if (kr != 0) {	/* fixed mapping refused: the old anywhere mapping */
+			addr = 0;
+			sz = 0;
+			kr = pIOConnectMapMemory64(conn, h, mach_task_self_, &addr, &sz, MAP_OPTS);
+		}
+		{
+			static unsigned nmaps;
+
+			if (nmaps++ < 2000)
+				dbg("sweet_drm_csf: map bo %u need %#llx -> addr %#llx size %#llx kr %#x\n", h,
+				    (unsigned long long)bo[h].size, (unsigned long long)addr, (unsigned long long)sz, (unsigned)kr);
+		}
 		trc("sweet_drm_csf: map bo %u -> %#x addr %#llx size %#llx\n", h, kr, (unsigned long long)addr, (unsigned long long)sz);
+		{
+			static unsigned nmaps;
+
+			if (nmaps++ < 60)
+				dbg("sweet_drm_csf: bo %u map -> kr %#x addr %#llx size %#llx (bo %#llx)\n", h, (unsigned)kr,
+				    (unsigned long long)addr, (unsigned long long)sz, (unsigned long long)bo[h].size);
+		}
 		if (kr)
 			return (errno = ENOMEM, MAP_FAILED);
 		bo[h].cpu = (void *)(uintptr_t)addr;
+		bo[h].mapsz = sz;	/* IOConnectUnmapMemory64 wants the mapped length, not the BO length (0x42000 -> 0x44000) */
+		for (uint32_t o = 1; o <= MAX_BO; o++) {
+			if (o != h && bo[o].cpu == bo[h].cpu) {
+				dbg("sweet_drm_csf: map bo %u at %p OVERLAPS bo %u (sizes %#llx/%#llx): unmap will hit a gap\n", h,
+				    bo[h].cpu, o, (unsigned long long)bo[h].mapsz, (unsigned long long)bo[o].mapsz);
+			}
+		}
 	}
 	return bo[h].cpu;
 }
@@ -937,8 +1313,11 @@ int darwin_drm_bo_unmap(void *addr, size_t size)
 	pthread_mutex_lock(&lk);
 	for (uint32_t h = 1; h <= MAX_BO; h++)
 		if (bo[h].cpu == addr) {
-			pIOConnectUnmapMemory64(conn, h, mach_task_self_, (uint64_t)(uintptr_t)addr);
+			uint64_t sz = bo[h].mapsz ? bo[h].mapsz : size;
+
+			pIOConnectUnmapMemory64(conn, h, mach_task_self_, (uint64_t)(uintptr_t)addr, sz);
 			bo[h].cpu = NULL;
+			bo_free_put((uint64_t)(uintptr_t)addr, sz);
 			break;
 		}
 	pthread_mutex_unlock(&lk);
@@ -953,6 +1332,15 @@ static int dev_query(struct drm_panthor_dev_query *q)
 
 	memset(&u, 0, sizeof(u));
 	if (q->type == DRM_PANTHOR_DEV_QUERY_GPU_INFO) {
+		static int gpu_logged;
+
+		if (!gpu_logged) {
+			gpu_logged = 1;
+			dbg("sweet_drm_csf: gpu id %#x tiler_features %#x thread_features %#x mem_features %#x mmu_features %#x core_features %#x shader_present %#llx "
+			    "tiler_present %#llx thread_max %u\n", info.gpu_id, info.tiler_features, info.thread_features, info.mem_features,
+			    info.mmu_features, info.core_features, (unsigned long long)info.shader_present, (unsigned long long)info.tiler_present,
+			    info.thread_max_threads);
+		}
 		sz = sizeof(u.g);
 		u.g.gpu_id = info.gpu_id;
 		u.g.csf_id = info.csf_id;
@@ -1007,13 +1395,13 @@ static int sameq_on(void)
 	return on;
 }
 
-static int run_syncs_w(const struct drm_panthor_obj_array *a, int wait, uint32_t g, uint64_t seq, uint32_t waitg);
+static int run_syncs_w(const struct drm_panthor_obj_array *a, int wait, uint32_t g, uint32_t cs, uint64_t seq, uint32_t waitg);
 static int run_syncs(const struct drm_panthor_obj_array *a, int wait, uint32_t g, uint64_t seq)
 {
-	return run_syncs_w(a, wait, g, seq, 0);
+	return run_syncs_w(a, wait, g, 0, seq, 0);
 }
 
-static int run_syncs_w(const struct drm_panthor_obj_array *a, int wait, uint32_t g, uint64_t seq, uint32_t waitg)
+static int run_syncs_w(const struct drm_panthor_obj_array *a, int wait, uint32_t g, uint32_t cs, uint64_t seq, uint32_t waitg)
 {
 	for (uint32_t i = 0; i < a->count; i++) {
 		const struct drm_panthor_sync_op *op = (const void *)(uintptr_t)(a->array + (uint64_t)i * a->stride);
@@ -1033,11 +1421,14 @@ static int run_syncs_w(const struct drm_panthor_obj_array *a, int wait, uint32_t
 			if (so_wait_point(op->handle, point, now_ns() + 10000000000ull) != 0)
 				return -1;
 		} else if (!wait && is_signal) {
-			trc("sweet_drm_csf: signal so %u point %llu (grp %u seq %llu; was val %llu pending seq %llu -> %llu)\n", op->handle,
-			    (unsigned long long)point, g, (unsigned long long)seq, (unsigned long long)so[op->handle].val,
+			trc("sweet_drm_csf: signal so %u point %llu (grp %u cs %u seq %llu; was val %llu pending seq %llu -> %llu)\n", op->handle,
+			    (unsigned long long)point, g, cs, (unsigned long long)seq, (unsigned long long)so[op->handle].val,
 			    (unsigned long long)so[op->handle].seq, (unsigned long long)so[op->handle].pend_val);
 			if (g && seq) {
+				if (so[op->handle].grp && (so[op->handle].grp != g || so[op->handle].cs != cs))
+					so_xpush(op->handle, so[op->handle].grp, so[op->handle].cs, so[op->handle].seq);
 				so[op->handle].grp = g;
+				so[op->handle].cs = cs;
 				so[op->handle].seq = seq;
 				so[op->handle].pend_val = point;
 			} else if (point > so[op->handle].val) {
@@ -1046,6 +1437,119 @@ static int run_syncs_w(const struct drm_panthor_obj_array *a, int wait, uint32_t
 		}
 	}
 	return 0;
+}
+
+/*
+ * GPU VA -> BO bindings, kept only to print submitted command streams of multi-queue (PanVK) groups: the FitnessWidget
+ * hang (kernel repo log rings5-20261217T075353Z) left group 1 cs 2 at seq 10 with extract on the CALL into the user
+ * stream; what that stream waits for is in the stream itself.
+ */
+#define MAX_VMB 1024
+static struct { uint64_t va, size, off; uint32_t bo; } vmb[MAX_VMB];
+
+static void vmb_note(uint32_t type, uint32_t h, uint64_t off, uint64_t va, uint64_t size)
+{
+	for (unsigned i = 0; i < MAX_VMB; i++) {
+		if (type == (uint32_t)DRM_PANTHOR_VM_BIND_OP_TYPE_UNMAP && vmb[i].size && vmb[i].va >= va && vmb[i].va < va + size)
+			vmb[i].size = 0;
+	}
+	if (type != (uint32_t)DRM_PANTHOR_VM_BIND_OP_TYPE_MAP)
+		return;
+	for (unsigned i = 0; i < MAX_VMB; i++)
+		if (!vmb[i].size) {
+			vmb[i].va = va; vmb[i].size = size; vmb[i].off = off; vmb[i].bo = h;
+			return;
+		}
+}
+
+static const uint64_t *vmb_cpu(uint64_t va, uint64_t bytes)
+{
+	for (unsigned i = 0; i < MAX_VMB; i++) {
+		uint32_t h = vmb[i].bo;
+
+		if (vmb[i].size && va >= vmb[i].va && va + bytes <= vmb[i].va + vmb[i].size && h && h <= MAX_BO && bo[h].cpu)
+			return (const uint64_t *)((const uint8_t *)bo[h].cpu + vmb[i].off + (va - vmb[i].va));
+	}
+	return NULL;
+}
+
+static uint64_t mq_ctx[MAX_GRP + 1][MAX_QUEUE];	/* PanVK subqueue context VA (r5a of the queue's first stream) */
+
+/* PanVK's per-subqueue syncobjs (panvk_cs_sync64 {seqno, error}) through the subqueue context's first word */
+static void mq_sync_dump(const char *why)
+{
+	static unsigned n;
+
+	if (n++ >= 6)
+		return;
+	for (uint32_t g = 1; g <= MAX_GRP; g++) {
+		const uint64_t *ctx, *so64;
+
+		if (!grp[g].used || grp[g].nq < 2 || !mq_ctx[g][0])
+			continue;
+		for (uint32_t c = 0; c < MAX_QUEUE; c++) {
+			uint64_t in[4] = { g, grp[g].last_seq[c], 0, c };
+
+			if (grp[g].last_seq[c])
+				dbg("sweet_drm_csf: mq %s: group %u cs %u last seq %llu %s\n", why, g, c,
+				    (unsigned long long)grp[g].last_seq[c], call(8, in, 4, NULL, 0) == 0 ? "done" : "PENDING");
+		}
+		ctx = vmb_cpu(mq_ctx[g][0], 8);
+		so64 = ctx ? vmb_cpu(ctx[0], 0x30) : NULL;
+		dbg("sweet_drm_csf: mq %s: group %u kernel seq %llu/%llu/%llu, syncobjs %#llx: %s seqno %llu/%llu/%llu error %#llx/%#llx/%#llx\n",
+		    why, g, (unsigned long long)grp[g].last_seq[0], (unsigned long long)grp[g].last_seq[1],
+		    (unsigned long long)grp[g].last_seq[2], ctx ? (unsigned long long)ctx[0] : 0ull, so64 ? "" : "(not CPU-visible)",
+		    so64 ? (unsigned long long)so64[0] : 0ull, so64 ? (unsigned long long)so64[2] : 0ull, so64 ? (unsigned long long)so64[4] : 0ull,
+		    so64 ? (unsigned long long)(uint32_t)so64[1] : 0ull, so64 ? (unsigned long long)(uint32_t)so64[3] : 0ull,
+		    so64 ? (unsigned long long)(uint32_t)so64[5] : 0ull);
+	}
+}
+
+/* the per-submit trace slows submission enough to hide timing bugs (it hid the syncobj one): only with SWEET_MQ_TRACE=1 */
+static int mq_trace_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *e = getenv("SWEET_MQ_TRACE");
+
+		on = e && e[0] == '1';
+	}
+	return on;
+}
+
+static void stream_dump(uint32_t g, uint32_t cs, uint64_t seq, uint64_t va, uint32_t size)
+{
+	static unsigned nsub, ndump;
+	const uint64_t *w;
+	uint32_t n = size / 8;
+
+	if (seq == 1 && size >= 8 && (w = vmb_cpu(va, 8)) != NULL && (w[0] >> 56) == 0x01 && ((w[0] >> 48) & 0xFF) == 0x5A)
+		mq_ctx[g][cs] = w[0] & 0xFFFFFFFFFFFFull;	/* MOVE48 r90 (cs_subqueue_ctx_reg) */
+	if (!mq_trace_on())
+		return;
+
+	if (nsub++ < 200)
+		dbg("sweet_drm_csf: mq submit group %u cs %u seq %llu stream %#llx size %u\n", g, cs, (unsigned long long)seq,
+		    (unsigned long long)va, size);
+	if (cs == 0 || seq > 10 || ndump >= 30)
+		return;
+	ndump++;
+	w = vmb_cpu(va, size);
+	if (w == NULL) {
+		dbg("sweet_drm_csf: mq stream %#llx not CPU-visible\n", (unsigned long long)va);
+		return;
+	}
+	if (n > 180)
+		n = 180;
+	for (uint32_t i = 0; i < n; i += 6) {
+		char b[200];
+		int o = 0;
+
+		for (uint32_t k = i; k < n && k < i + 6; k++)
+			o += snprintf(b + o, sizeof(b) - (size_t)o, " %016llx", (unsigned long long)w[k]);
+		dbg("sweet_drm_csf: mq cs %u seq %llu +%#x:%s\n", cs, (unsigned long long)seq, i * 8, b);
+	}
 }
 
 static int vm_bind(struct drm_panthor_vm_bind *b)
@@ -1068,11 +1572,6 @@ static int vm_bind(struct drm_panthor_vm_bind *b)
 			 * MAP_UNCACHED -> SWEET_CSF_MAP_UC (8, kernel patch 0520): PanVK keeps sync objects and queue contexts out of the GPU L2;
 			 * kernels before 0520 refuse the bit (kIOReturnBadArgument) and map everything uncached anyway, so retry without it.
 			 */
-			/*
-			 * Everything but PanVK's MAP_UNCACHED pool (sync objects, queue contexts) may sit in the GPU L2 (kernel patch 0520,
-			 * sweetcsfcached=1; cached pages outer shareable). Caching only NO_MMAP BOs (shim 173763b) was a dead end: the hangs and
-			 * glitches came from the missing shareability, not from which BOs were cached.
-			 */
 			if (op->flags & DRM_PANTHOR_VM_BIND_OP_MAP_UNCACHED) {
 				in[4] |= 8u;
 				kr = call(3, in, 5, NULL, 0);
@@ -1088,6 +1587,8 @@ static int vm_bind(struct drm_panthor_vm_bind *b)
 			in[1] = op->size;
 			kr = call(4, in, 2, NULL, 0);
 		}
+		if (!kr)
+			vmb_note(type, op->bo_handle, op->bo_offset, op->va, op->size);
 		if (kr) {
 			dbg("sweet_drm_csf: VM_BIND op %u type %#x va %#llx size %#llx -> %#x\n", i, type, (unsigned long long)op->va,
 			    (unsigned long long)op->size, kr);
@@ -1105,31 +1606,64 @@ static int group_submit(struct drm_panthor_group_submit *s)
 
 	if (!g || g > MAX_GRP || !grp[g].used)
 		return fail(EINVAL);
+	if (grp[g].nq > 1 && mq_ctx[g][0]) {	/* PanVK's syncobjs as the CPU sees them before each group submit (first 40) */
+		static unsigned n;
+		const uint64_t *ctx = vmb_cpu(mq_ctx[g][0], 8), *so64 = ctx ? vmb_cpu(ctx[0], 0x30) : NULL;
+
+		if (so64 && mq_trace_on() && n++ < 40)
+			dbg("sweet_drm_csf: mq before submit %u: kernel seq %llu/%llu/%llu syncobj seqno %llu/%llu/%llu (%u queue submits)\n", n,
+			    (unsigned long long)grp[g].last_seq[0], (unsigned long long)grp[g].last_seq[1], (unsigned long long)grp[g].last_seq[2],
+			    (unsigned long long)so64[0], (unsigned long long)so64[2], (unsigned long long)so64[4], s->queue_submits.count);
+	}
 	for (uint32_t i = 0; i < s->queue_submits.count; i++) {
 		struct drm_panthor_queue_submit *q = (void *)(uintptr_t)(s->queue_submits.array + (uint64_t)i * s->queue_submits.stride);
-		uint64_t seq = grp[g].last_seq;
+		uint32_t cs = q->queue_index;
+		uint64_t seq;
 
-		if (q->queue_index != 0)
+		/* PanVK gives each group three subqueues (vertex/tiler, fragment, compute) and submits to any
+		 * of them; each has its own kernel CS slot (kernel 0458), its own ring in that VM and its own
+		 * seqno stream. A sync object signalled here waits on that (group, queue) seqno. */
+		if (cs >= MAX_QUEUE)
 			return fail(EINVAL);
-		if (run_syncs_w(&q->syncs, 1, 0, 0, g))
+		seq = grp[g].last_seq[cs];
+		if (run_syncs_w(&q->syncs, 1, 0, 0, 0, g))
 			return -1;
 		if (q->stream_size) {
-			uint64_t in[3] = { g, q->stream_addr, q->stream_size }, out = 0;
-			kern_return_t kr = call(7, in, 3, &out, 1);
+			uint64_t in[4] = { g, q->stream_addr, q->stream_size, cs }, out = 0;
+			kern_return_t kr = call(7, in, 4, &out, 1);
 
 			if (kr) {
-				dbg("sweet_drm_csf: GROUP_SUBMIT stream %#llx size %u -> %#x\n", (unsigned long long)q->stream_addr, q->stream_size, kr);
+				dbg("sweet_drm_csf: GROUP_SUBMIT queue %u stream %#llx size %u -> %#x\n", cs, (unsigned long long)q->stream_addr, q->stream_size, kr);
 				return fail(kr_errno(kr));
 			}
-			seq = grp[g].last_seq = out;
-			trc("sweet_drm_csf: submit group %u stream %#llx size %u -> seq %llu\n", g, (unsigned long long)q->stream_addr,
+			seq = grp[g].last_seq[cs] = out;
+			if (grp[g].nq > 1)
+				stream_dump(g, cs, seq, q->stream_addr, q->stream_size);
+			trc("sweet_drm_csf: submit group %u queue %u stream %#llx size %u -> seq %llu\n", g, cs, (unsigned long long)q->stream_addr,
 			    q->stream_size, (unsigned long long)seq);
 		}
-		if (run_syncs(&q->syncs, 0, seq ? g : 0, seq))
+		if (run_syncs_w(&q->syncs, 0, seq ? g : 0, cs, seq, 0))
 			return -1;
 	}
 	return 0;
 }
+
+/*
+ * Set by a client before its first TILER_HEAP_CREATE (SweetMetal does, libsweetgl does not): cap the initial chunks at
+ * 2. The whole heap stays CPU-mapped (bo_map_locked; unmapping it raised EXC_GUARD at the heap address, log
+ * rings2-20261217T060159Z, like the close path's comment), and PanVK's 5 x 2 MiB counted 10 MiB of iokit_mapped
+ * against the process: FitnessWidget (30 MiB jetsam limit) was killed with 21776 KB iokit_mapped right after its first
+ * Metal frame (log rings-20261217T054943Z). There is no growth path, so a client whose binning outgrows 4 MiB would
+ * fault; small Metal clients (widgets) bin a few hundred pixels square.
+ */
+int sweet_drm_csf_heap_small;
+/*
+ * Set by a client before its first TILER_HEAP_CREATE (SweetMetal does for backboardd, 2026-12-27): at least this many initial
+ * chunks when heap_small is off. There is still no growth path, and a tiler that outgrows its heap waits for chunks forever: with
+ * merged render passes (one pass carries many CA draws) backboardd's 2 x 2 MiB heap hung the GPU (run cycle-20261227T042713Z: cs 0
+ * blocked with req_resource 0xc000c, the fragment and compute subqueues waiting on it).
+ */
+int sweet_drm_csf_heap_min;
 
 static int heap_create(struct drm_panthor_tiler_heap_create *h)
 {
@@ -1145,9 +1679,15 @@ static int heap_create(struct drm_panthor_tiler_heap_create *h)
 		}
 	if (!id || !h->chunk_size || (h->chunk_size & 0xFFF) || !h->initial_chunk_count)
 		return fail(EINVAL);
-	total = 0x4000 + (uint64_t)h->chunk_size * h->initial_chunk_count;	/* context page (16 KiB kernel page) + chunks */
-	trc("sweet_drm_csf: heap %u: chunk %#x x %u (max %u, target %u) = %#llx bytes\n", id, h->chunk_size, h->initial_chunk_count,
-	    h->max_chunks, h->target_in_flight, (unsigned long long)total);
+	unsigned chunks = h->initial_chunk_count;
+	if (sweet_drm_csf_heap_small && chunks > 2)
+		chunks = 2;	/* 32-chunk experiment (M4v) did not change the partial render */
+	else if (!sweet_drm_csf_heap_small && sweet_drm_csf_heap_min > 0 && chunks < (unsigned)sweet_drm_csf_heap_min)
+		chunks = (unsigned)sweet_drm_csf_heap_min;
+
+	total = 0x4000 + (uint64_t)h->chunk_size * chunks;	/* context page (16 KiB kernel page) + chunks */
+	trc("sweet_drm_csf: heap %u: chunk %#x x %u (asked %u, max %u, target %u) = %#llx bytes\n", id, h->chunk_size, chunks,
+	    h->initial_chunk_count, h->max_chunks, h->target_in_flight, (unsigned long long)total);
 	in[0] = total;
 	if (call(1, in, 1, out, 2)) {
 		dbg("sweet_drm_csf: heap %u: boNew failed\n", id);
@@ -1178,7 +1718,7 @@ static int heap_create(struct drm_panthor_tiler_heap_create *h)
 	}
 	trc("sweet_drm_csf: heap %u: CPU map %p\n", id, (void *)cpu);
 	memset(cpu, 0, 0x4000);	/* heap context (HEAP_CONTEXT_SIZE 32, stride = L2 line), zero */
-	for (uint32_t c = 0; c < h->initial_chunk_count; c++) {	/* chunk c links to chunk c-1 (panthor_alloc_heap_chunk: newest chunk is the list head) */
+	for (uint32_t c = 0; c < chunks; c++) {	/* chunk c links to chunk c-1 (panthor_alloc_heap_chunk: newest chunk is the list head) */
 		uint64_t *hdr = (uint64_t *)(cpu + 0x4000 + (uint64_t)c * h->chunk_size);
 
 		memset(hdr, 0, 64);
@@ -1192,7 +1732,7 @@ static int heap_create(struct drm_panthor_tiler_heap_create *h)
 	heap[id].size = out[1];
 	h->handle = id;
 	h->tiler_heap_ctx_gpu_va = va;
-	h->first_heap_chunk_gpu_va = va + 0x4000 + (uint64_t)(h->initial_chunk_count - 1) * h->chunk_size;
+	h->first_heap_chunk_gpu_va = va + 0x4000 + (uint64_t)(chunks - 1) * h->chunk_size;
 	return 0;
 }
 
@@ -1283,17 +1823,27 @@ int drmIoctl(int fd, unsigned long request, void *arg)
 		uint64_t out = 0;
 		kern_return_t kr;
 
-		if (c->queues.count != 1) {
+		/* PanVK creates a CSF group with three queues (vertex/tiler, fragment, compute); the kernel
+		 * programs one CS slot per queue (kernel 0458), so pass the count along. */
+		trc("sweet_drm_csf: GROUP_CREATE queues %u prio %u vm %u\n", c->queues.count, c->priority, c->vm_id);
+		if (c->queues.count < 1 || c->queues.count > MAX_QUEUE) {
 			r = fail(EINVAL);
 			break;
 		}
-		kr = call(5, NULL, 0, &out, 1);
+		{
+			uint64_t qn = c->queues.count;
+
+			kr = call(5, &qn, 1, &out, 1);
+		}
 		if (kr || out == 0 || out > MAX_GRP) {
+			trc("sweet_drm_csf: GROUP_CREATE call kr %d out %llu\n", (int)kr, (unsigned long long)out);
 			r = fail(kr ? kr_errno(kr) : ENOSPC);
 			break;
 		}
+		trc("sweet_drm_csf: GROUP_CREATE group %llu\n", (unsigned long long)out);
 		grp[out].used = 1;
-		grp[out].last_seq = 0;
+		memset(grp[out].last_seq, 0, sizeof(grp[out].last_seq));
+		grp[out].nq = c->queues.count;
 		c->group_handle = (uint32_t)out;
 		break;
 	}
