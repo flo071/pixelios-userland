@@ -9,7 +9,7 @@
 Both modes run the same tweaks (apply) over a small file-system object: Live edits a directory, Plan records
 what Live would do. Paths given to the object are relative to the root.
 """
-import fnmatch, hashlib, io, ipaddress, os, plistlib, shutil, struct, subprocess, sys, tarfile, tempfile
+import fnmatch, hashlib, io, ipaddress, json, os, plistlib, shutil, struct, subprocess, sys, tarfile, tempfile
 
 BUILD = '20H392'
 VERSION = '16.7.16'
@@ -1167,11 +1167,65 @@ def tweak_pixos_jobs(fs):
     print('launchd.plist: %d PixOS jobs registered (%s)' % (len(PIXOS_JOBS), ', '.join(l for l, _ in PIXOS_JOBS)))
 
 
+EXTRA_TREE_ENV = 'PIXOS_EXTRA_TREE'    # directory whose files are installed into the root at the same relative paths; unset = nothing
+EXTRA_JOBS_ENV = 'PIXOS_EXTRA_JOBS'    # JSON file: [{"label": "org.pixelios.x", "args": ["/usr/local/bin/x", ...]}, ...]; unset = nothing
+# Only these prefixes may be filled from PIXOS_EXTRA_TREE (the same places the dev overlay may write, xnu patches 0117/0453/0473).
+EXTRA_TREE_ALLOW = ('usr/local/', 'System/Library/Audio/Plug-Ins/HAL/PixOSAudio.driver/')
+
+
+def tweak_extra(fs):
+    """cheetah root 30 (user 2026-12-27): bake in what dev overlays had persisted on the phone (PixOSAudio, pixtone ringer keeper,
+    pixbright, SweetMetal, pixhang/pixhome) so a fresh userdata flash keeps speaker, brightness and the Metal plug-in. Files are
+    root:wheel, 0755 when the source is executable else 0644; every Mach-O must carry a code signature (launchd/AMFI, xnu 0035)."""
+    tree = os.environ.get(EXTRA_TREE_ENV)
+    if tree:
+        n = 0
+        for d, dirs, files in os.walk(tree):
+            dirs.sort()
+            for name in sorted(files):
+                src = os.path.join(d, name)
+                rel = os.path.relpath(src, tree)
+                if os.path.islink(src):
+                    raise RuntimeError(f'extra tree: {rel} is a symlink (refused)')
+                if not rel.startswith(EXTRA_TREE_ALLOW):
+                    raise RuntimeError(f'extra tree: {rel} is outside {EXTRA_TREE_ALLOW}')
+                with open(src, 'rb') as f:
+                    data = f.read()
+                if data[:4] == b'\xcf\xfa\xed\xfe' and not macho_signed(data):
+                    raise RuntimeError(f'extra tree: {rel} is an unsigned Mach-O (sign it with ldid -S)')
+                fs.makedirs(os.path.dirname(rel))
+                fs.write(rel, data, 0, 0, 0o755 if os.stat(src).st_mode & 0o111 else 0o644)
+                n += 1
+        print(f'extra tree: {n} files from {tree}')
+    else:
+        print(f'extra tree: none ({EXTRA_TREE_ENV} unset)')
+    jobs_file = os.environ.get(EXTRA_JOBS_ENV)
+    if not jobs_file:
+        print(f'extra jobs: none ({EXTRA_JOBS_ENV} unset)')
+        return
+    with open(jobs_file) as f:
+        jobs = json.load(f)
+    for j in jobs:
+        prog = j['args'][0]
+        if not j['label'].startswith('org.pixelios.') or not prog.startswith('/'):
+            raise RuntimeError(f'extra jobs: bad entry {j}')
+        if not macho_signed(fs.read(prog.lstrip('/'))):
+            raise RuntimeError(f'extra jobs: {prog} has no LC_CODE_SIGNATURE; launchd would panic on it')
+
+    def fix(pl):
+        for j in jobs:
+            pl['LaunchDaemons']['/System/Library/LaunchDaemons/%s.plist' % j['label']] = {
+                'Label': j['label'], 'ProgramArguments': list(j['args']), 'RunAtLoad': True, 'KeepAlive': False,
+                'UserName': 'root', 'StandardOutPath': '/dev/console', 'StandardErrorPath': '/dev/console'}
+    edit_plist(fs, 'System/Library/xpc/launchd.plist', fix)
+    print('extra jobs: %s' % ', '.join('%s %s' % (j['label'], ' '.join(j['args'])) for j in jobs))
+
+
 def apply(fs):
     for step in (tweak_launchd, tweak_wifid_probe, tweak_ping, tweak_containers, tweak_activation, tweak_feature_flags, tweak_audio,
                  tweak_stock_apps, tweak_btapp, tweak_btconfig, tweak_coreaudio_trace, tweak_bluetool, tweak_wallpapers, tweak_device_name,
                  tweak_migration, tweak_activation_ark, tweak_bluejay_parity, tweak_probe, tweak_pixos_jobs, tweak_preferences, tweak_sweetgl,
-                 tweak_webkit):
+                 tweak_webkit, tweak_extra):
         step(fs)
 
 
